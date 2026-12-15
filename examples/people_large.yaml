@@ -1,0 +1,39 @@
+# Settings for tens of millions of records: the same comparisons as
+# people.yaml with tighter blocking, because candidate pairs grow with the
+# square of block sizes. (At 10M rows, "same first name and surname" alone is
+# ~9 billion pairs; adding year of birth cuts that by ~65x.)
+unique_id: unique_id
+link_type: dedupe_only
+
+blocking_rules:
+  - [first_name, surname, {column: dob, prefix: 4}]   # same name, same year of birth
+  - [dob, city]
+  - [dob, surname]
+  - [email]
+
+comparisons:
+  - column: first_name
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: surname
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: dob
+    levels:
+      - exact
+      - levenshtein: 1
+      - levenshtein: 2
+  - column: city
+    term_frequency: true
+    levels:
+      - exact
+  - column: email
+    levels:
+      - exact
+      - levenshtein: 2

@@ -1,0 +1,35 @@
+[package]
+name = "ferrolink"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ahash = "0.8.17"
+anyhow = "1.0.105"
+arrow-array = "60.2.0"
+arrow-cast = "60.2.0"
+arrow-schema = "60.2.0"
+clap = { version = "4.6.10", features = ["derive"] }
+csv = "1.4.0"
+futures-util = { version = "0.3.34", optional = true }
+hashbrown = "0.17.2"
+object_store = { version = "0.14.3", default-features = false, features = ["aws"], optional = true }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap", "zstd", "lz4", "flate2-rust_backend"] }
+rayon = "1.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_norway = "0.9.42"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "time", "fs", "io-util"], optional = true }
+
+[dev-dependencies]
+strsim = "0.11.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+
+[features]
+default = ["s3"]
+# Read inputs from and write outputs to s3:// URIs.
+s3 = ["dep:object_store", "dep:tokio", "dep:futures-util"]

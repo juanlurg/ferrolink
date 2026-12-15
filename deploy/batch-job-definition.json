@@ -1,0 +1,27 @@
+{
+  "jobDefinitionName": "ferrolink-dedupe",
+  "type": "container",
+  "platformCapabilities": ["FARGATE"],
+  "containerProperties": {
+    "image": "<account-id>.dkr.ecr.<region>.amazonaws.com/ferrolink:latest",
+    "command": [
+      "run",
+      "--settings", "s3://<bucket>/config/settings.yaml",
+      "--input", "s3://<bucket>/input/",
+      "--output", "s3://<bucket>/output/pairs.parquet",
+      "--clusters", "s3://<bucket>/output/clusters.parquet",
+      "--model", "s3://<bucket>/output/model.json"
+    ],
+    "resourceRequirements": [
+      { "type": "VCPU", "value": "4" },
+      { "type": "MEMORY", "value": "8192" }
+    ],
+    "runtimePlatform": { "cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX" },
+    "ephemeralStorage": { "sizeInGiB": 50 },
+    "jobRoleArn": "arn:aws:iam::<account-id>:role/<role-with-s3-read-write-on-the-bucket>",
+    "executionRoleArn": "arn:aws:iam::<account-id>:role/ecsTaskExecutionRole",
+    "networkConfiguration": { "assignPublicIp": "ENABLED" }
+  },
+  "retryStrategy": { "attempts": 3 },
+  "timeout": { "attemptDurationSeconds": 3600 }
+}

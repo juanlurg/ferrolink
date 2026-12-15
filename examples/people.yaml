@@ -1,0 +1,40 @@
+# Settings for the synthetic people data written by `ferrolink generate`.
+unique_id: unique_id
+link_type: dedupe_only
+
+# A pair is compared if it agrees on ANY of these rules.
+blocking_rules:
+  - [first_name, surname]
+  - [dob]
+  - [email]
+
+# Levels are tried top to bottom; the first that holds wins.
+comparisons:
+  - column: first_name
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: surname
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: dob
+    levels:
+      - exact
+      - levenshtein: 1
+      - levenshtein: 2
+  - column: city
+    term_frequency: true
+    levels:
+      - exact
+  - column: email
+    levels:
+      - exact
+      - levenshtein: 2
+
+training:
+  u_max_pairs: 5000000
