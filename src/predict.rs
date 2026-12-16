@@ -76,11 +76,12 @@ impl Scorer {
                 let col = &ds.columns[cmp.column(k)];
                 let u_exact = params.levels[0].u;
                 let floor = cfg.tf_minimum_u_value.unwrap_or(0.0);
+                let scale = cfg.tf_adjustment_weight.unwrap_or(1.0);
                 col.counts
                     .iter()
                     .map(|&c| {
                         let freq = (c as f64 / col.non_null as f64).max(floor);
-                        (u_exact / freq).log2() as f32
+                        (scale * (u_exact / freq).log2()) as f32
                     })
                     .collect()
             }));

@@ -161,11 +161,12 @@ struct Interner {
     counts: Vec<u32>,
     ids: Vec<u32>,
     lowercase: bool,
+    raw: bool,
     buf: String,
 }
 
 impl Interner {
-    fn new(lowercase: bool) -> Self {
+    fn new(lowercase: bool, raw: bool) -> Self {
         Interner {
             arena: StrArena::default(),
             table: HashTable::new(),
@@ -173,12 +174,14 @@ impl Interner {
             counts: Vec::new(),
             ids: Vec::new(),
             lowercase,
+            raw,
             buf: String::new(),
         }
     }
 
     fn push(&mut self, value: Option<&str>) {
-        let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        let value = if self.raw { value } else { value.map(str::trim).filter(|v| !v.is_empty()) };
+        let Some(value) = value else {
             self.ids.push(NULL);
             return;
         };
@@ -234,7 +237,14 @@ fn expand_inputs(inputs: &[String]) -> Result<Vec<(usize, String)>> {
 /// Loads `inputs` (CSV or Parquet files, or directories of them), keeping only
 /// the id column and `columns`. Each `inputs` entry is one source dataset,
 /// reported in the output under the matching entry of `names`.
-pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[String], lowercase: bool) -> Result<Dataset> {
+pub fn load(
+    inputs: &[String],
+    names: &[String],
+    id_column: &str,
+    columns: &[String],
+    lowercase: bool,
+    raw: bool,
+) -> Result<Dataset> {
     if inputs.is_empty() {
         bail!("no input given");
     }
@@ -243,7 +253,7 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     }
     let mut id_arena = StrArena::default();
     let mut source: Vec<u8> = Vec::new();
-    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase)).collect();
+    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase, raw)).collect();
 
     for (src, file) in expand_inputs(inputs)? {
         let before = id_arena.len();
