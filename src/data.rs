@@ -7,14 +7,16 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use arrow_array::{Array, StringArray};
 use arrow_array::cast::AsArray;
-use arrow_schema::DataType;
+use arrow_array::{Array, ArrayRef, Int32DictionaryArray, StringArray};
+use arrow_schema::{DataType, Field, Schema};
 use hashbrown::HashTable;
 use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+use parquet::basic::Encoding;
 use rayon::prelude::*;
 
 /// Id of a missing value.
@@ -123,43 +125,50 @@ impl Dataset {
     /// A dataset from in-memory rows; `sources[i]` is the source of row `i`.
     pub fn from_table(names: &[&str], table: &[Vec<Option<String>>], sources: &[u8]) -> Dataset {
         let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false)).collect();
+        let mut rows = Vec::with_capacity(table.len() * names.len());
         for row in table {
             for (interner, value) in interners.iter_mut().zip(row) {
-                interner.push(value.as_deref());
+                rows.push(interner.intern(value.as_deref()));
             }
         }
         let n = table.len();
-        let mut rows = Vec::with_capacity(n * names.len());
-        for i in 0..n {
-            rows.extend(interners.iter().map(|it| it.ids[i]));
-        }
         Dataset {
             n,
             ids: Ids::Int((0..n as i64).collect()),
             source: sources.to_vec(),
             source_names: (0..=sources.iter().copied().max().unwrap_or(0)).map(|s| format!("source{s}")).collect(),
-            columns: names
-                .iter()
-                .zip(interners)
-                .map(|(name, it)| Column {
-                    name: name.to_string(),
-                    non_null: it.counts.iter().map(|&c| c as u64).sum(),
-                    values: it.arena,
-                    counts: it.counts,
-                })
-                .collect(),
+            columns: names.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect(),
             rows,
         }
     }
 }
 
-/// Builds one dictionary-encoded column.
+/// Trimmed (and, if asked, lowercased) form of `value`; `None` when nothing is left.
+#[inline]
+fn normalise<'a>(value: &'a str, lowercase: bool, buf: &'a mut String) -> Option<&'a str> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if lowercase && value.chars().any(|c| c.is_uppercase()) {
+        buf.clear();
+        buf.extend(value.chars().flat_map(char::to_lowercase));
+        Some(buf.as_str())
+    } else {
+        Some(value)
+    }
+}
+
+/// Builds one dictionary-encoded column: distinct values get dense ids in
+/// order of first appearance.
 struct Interner {
     arena: StrArena,
+    /// Hash of every distinct value, so growing the table never rereads the
+    /// strings and a dictionary can be merged into another without rehashing.
+    hashes: Vec<u64>,
     table: HashTable<u32>,
     hasher: ahash::RandomState,
     counts: Vec<u32>,
-    ids: Vec<u32>,
     lowercase: bool,
     buf: String,
 }
@@ -168,42 +177,119 @@ impl Interner {
     fn new(lowercase: bool) -> Self {
         Interner {
             arena: StrArena::default(),
+            hashes: Vec::new(),
             table: HashTable::new(),
             hasher: ahash::RandomState::with_seeds(1, 2, 3, 4),
             counts: Vec::new(),
-            ids: Vec::new(),
             lowercase,
             buf: String::new(),
         }
     }
 
-    fn push(&mut self, value: Option<&str>) {
-        let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
-            self.ids.push(NULL);
-            return;
-        };
-        let value = if self.lowercase && value.chars().any(|c| c.is_uppercase()) {
-            self.buf.clear();
-            self.buf.extend(value.chars().flat_map(char::to_lowercase));
-            self.buf.as_str()
-        } else {
-            value
-        };
-        let hash = self.hasher.hash_one(value);
-        let (arena, hasher) = (&self.arena, &self.hasher);
-        let found = self.table.find(hash, |&id| arena.get(id) == value).copied();
+    /// Id of an already normalised `value` with hash `hash`, counted `count` times.
+    #[inline]
+    fn intern_hashed(&mut self, value: &str, hash: u64, count: u32) -> u32 {
+        let (arena, hashes) = (&self.arena, &self.hashes);
+        let found = self.table.find(hash, |&id| hashes[id as usize] == hash && arena.get(id) == value).copied();
         let id = match found {
             Some(id) => id,
             None => {
                 let id = self.arena.push(value);
-                let arena = &self.arena;
-                self.table.insert_unique(hash, id, |&id| hasher.hash_one(arena.get(id)));
+                self.hashes.push(hash);
+                let hashes = &self.hashes;
+                self.table.insert_unique(hash, id, |&id| hashes[id as usize]);
                 self.counts.push(0);
                 id
             }
         };
-        self.counts[id as usize] += 1;
-        self.ids.push(id);
+        self.counts[id as usize] += count;
+        id
+    }
+
+    /// Id of `value` (`NULL` when it is missing or blank), counting one more record for it.
+    #[inline]
+    fn intern(&mut self, value: Option<&str>) -> u32 {
+        let mut buf = std::mem::take(&mut self.buf);
+        let id = match value.and_then(|v| normalise(v, self.lowercase, &mut buf)) {
+            Some(v) => {
+                let hash = self.hasher.hash_one(v);
+                self.intern_hashed(v, hash, 1)
+            }
+            None => NULL,
+        };
+        self.buf = buf;
+        id
+    }
+
+    /// Adds every value of `other` (a dictionary built with the same
+    /// normalisation), returning the id each of its ids maps to.
+    fn absorb(&mut self, other: &Interner) -> Vec<u32> {
+        let n = other.arena.len();
+        let hashes = &self.hashes;
+        self.table.reserve(n, |&id| hashes[id as usize]);
+        (0..n).map(|i| self.intern_hashed(other.arena.get(i as u32), other.hashes[i], other.counts[i])).collect()
+    }
+
+    fn into_column(self, name: &str) -> Column {
+        Column {
+            name: name.to_string(),
+            non_null: self.counts.iter().map(|&c| c as u64).sum(),
+            values: self.arena,
+            counts: self.counts,
+        }
+    }
+}
+
+/// Record ids as they are read: integers until a source turns out to hold text.
+enum IdBuilder {
+    Int(Vec<i64>),
+    Str(StrArena),
+}
+
+impl IdBuilder {
+    fn len(&self) -> usize {
+        match self {
+            IdBuilder::Int(v) => v.len(),
+            IdBuilder::Str(a) => a.len(),
+        }
+    }
+
+    fn push_str(&mut self, id: &str) {
+        if let IdBuilder::Int(ints) = self {
+            let mut arena = StrArena::default();
+            for i in ints.iter() {
+                arena.push(&i.to_string());
+            }
+            *self = IdBuilder::Str(arena);
+        }
+        let IdBuilder::Str(arena) = self else { unreachable!() };
+        arena.push(id);
+    }
+
+    fn extend_ints(&mut self, ints: &[i64]) {
+        match self {
+            IdBuilder::Int(v) => v.extend_from_slice(ints),
+            IdBuilder::Str(a) => {
+                for i in ints {
+                    a.push(&i.to_string());
+                }
+            }
+        }
+    }
+
+    /// Integer ids when every id reads as an integer, text otherwise.
+    fn finish(self) -> Ids {
+        match self {
+            IdBuilder::Int(v) => Ids::Int(v),
+            IdBuilder::Str(arena) => {
+                let parsed: Option<Vec<i64>> =
+                    (0..arena.len() as u32).into_par_iter().map(|i| arena.get(i).parse::<i64>().ok()).collect();
+                match parsed {
+                    Some(ints) => Ids::Int(ints),
+                    None => Ids::Str(arena),
+                }
+            }
+        }
     }
 }
 
@@ -241,122 +327,307 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     if inputs.len() > 255 {
         bail!("at most 255 inputs are supported; pass a directory instead of many files");
     }
-    let mut id_arena = StrArena::default();
+    let mut ids = IdBuilder::Int(Vec::new());
     let mut source: Vec<u8> = Vec::new();
     let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase)).collect();
+    // Value ids, row-major.
+    let mut rows: Vec<u32> = Vec::new();
 
     for (src, file) in expand_inputs(inputs)? {
-        let before = id_arena.len();
+        let before = ids.len();
         if file.ends_with(".parquet") {
-            load_parquet(&file, id_column, columns, &mut id_arena, &mut interners)?;
+            load_parquet(&file, id_column, columns, &mut ids, &mut interners, &mut rows)?;
         } else {
-            load_csv(&file, id_column, columns, &mut id_arena, &mut interners)?;
+            load_csv(&file, id_column, columns, &mut ids, &mut interners, &mut rows)?;
         }
-        source.resize(source.len() + (id_arena.len() - before), src as u8);
+        source.resize(source.len() + (ids.len() - before), src as u8);
     }
 
-    let n = id_arena.len();
     let _span = crate::timing::span("load.finish");
+    let n = ids.len();
     if n >= NULL as usize {
         bail!("too many records ({n}); the limit is {}", NULL - 1);
     }
-    let ids = match id_arena.iter().map(|s| s.parse::<i64>().ok()).collect::<Option<Vec<i64>>>() {
-        Some(ints) => Ids::Int(ints),
-        None => Ids::Str(id_arena),
-    };
-
-    let stride = columns.len();
-    let mut rows = vec![NULL; n * stride];
-    if stride > 0 {
-        rows.par_chunks_mut(stride).enumerate().for_each(|(i, row)| {
-            for (slot, interner) in row.iter_mut().zip(&interners) {
-                *slot = interner.ids[i];
-            }
-        });
-    }
-    let columns = columns
-        .iter()
-        .zip(interners)
-        .map(|(name, it)| Column {
-            name: name.clone(),
-            non_null: it.counts.iter().map(|&c| c as u64).sum(),
-            values: it.arena,
-            counts: it.counts,
-        })
-        .collect();
-
+    let ids = ids.finish();
+    let columns = columns.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect();
     Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows })
+}
+
+/// One column of one row group, dictionary-encoded on its own: `ids` index
+/// into `dict`, whose values are in order of first appearance.
+struct Chunk {
+    dict: Interner,
+    ids: Vec<u32>,
+}
+
+enum Decoded {
+    Column(Chunk),
+    IntIds(Vec<i64>),
+    StrIds(StrArena),
+}
+
+/// A `Vec`'s spare capacity that several threads fill at disjoint positions.
+struct Uninit<'a>(&'a [std::cell::UnsafeCell<std::mem::MaybeUninit<u32>>]);
+
+unsafe impl Sync for Uninit<'_> {}
+
+impl<'a> Uninit<'a> {
+    fn new(spare: &'a mut [std::mem::MaybeUninit<u32>]) -> Self {
+        // UnsafeCell<T> has the same layout as T.
+        Uninit(unsafe { &*(spare as *mut [std::mem::MaybeUninit<u32>] as *const [std::cell::UnsafeCell<std::mem::MaybeUninit<u32>>]) })
+    }
+
+    /// Safety: no two threads may write the same position.
+    #[inline]
+    unsafe fn write(&self, at: usize, value: u32) {
+        unsafe { (*self.0[at].get()).write(value) };
+    }
 }
 
 fn load_parquet(
     path: &str,
     id_column: &str,
     columns: &[String],
-    ids: &mut StrArena,
+    ids: &mut IdBuilder,
     interners: &mut [Interner],
+    rows: &mut Vec<u32>,
 ) -> Result<()> {
     let file = File::open(path).with_context(|| format!("opening {path}"))?;
     let metadata =
         ArrowReaderMetadata::load(&file, Default::default()).with_context(|| format!("reading {path}"))?;
-    for name in columns.iter().map(String::as_str).chain([id_column]) {
+    let wanted: Vec<&str> = columns.iter().map(String::as_str).chain([id_column]).collect();
+    for name in &wanted {
         if metadata.schema().field_with_name(name).is_err() {
             bail!("{path} has no column {name:?}");
         }
     }
-    let wanted: Vec<&str> = columns.iter().map(String::as_str).chain([id_column]).collect();
-    let mask = ProjectionMask::columns(metadata.parquet_schema(), wanted.iter().copied());
+    let lowercase = interners.first().is_some_and(|i| i.lowercase);
 
-    // One row group, decoded and with every wanted column rendered as text.
-    type Decoded = Vec<(StringArray, Vec<StringArray>)>;
-    let decode = |group: usize| -> Result<Decoded> {
+    // The same file read so that text columns come back as the file's own
+    // dictionaries (indices plus distinct values) instead of one string per row.
+    let as_dictionary = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8);
+    let hinted: Vec<Field> = metadata
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            if wanted.contains(&f.name().as_str()) && f.name() != id_column && as_dictionary(f.data_type()) {
+                let dict = DataType::Dictionary(Box::new(DataType::Int32), Box::new(f.data_type().clone()));
+                Field::new(f.name(), dict, f.is_nullable())
+            } else {
+                f.as_ref().clone()
+            }
+        })
+        .collect();
+    let dict_metadata = ArrowReaderMetadata::try_new(
+        metadata.metadata().clone(),
+        ArrowReaderOptions::new().with_schema(Arc::new(Schema::new(hinted))),
+    )
+    .ok();
+
+    // Decodes one column of one row group and dictionary-encodes it locally.
+    let decode = |group: usize, c: usize| -> Result<Decoded> {
+        let name = wanted[c];
+        let parquet_schema = metadata.parquet_schema();
+        let leaf = (0..parquet_schema.num_columns())
+            .find(|&i| parquet_schema.column(i).path().parts() == [name.to_string()].as_slice());
+        // Worth reading as a dictionary only if every page of the chunk is dictionary-encoded.
+        let all_dictionary = leaf.is_some_and(|i| {
+            let chunk = metadata.metadata().row_group(group).column(i);
+            chunk.dictionary_page_offset().is_some()
+                && match chunk.page_encoding_stats_mask() {
+                    Some(mask) => mask.is_only(Encoding::PLAIN_DICTIONARY) || mask.is_only(Encoding::RLE_DICTIONARY),
+                    None => chunk.uncompressed_size() <= 6 * chunk.num_values(),
+                }
+        });
+        let is_id = c == columns.len();
+        let meta = match &dict_metadata {
+            Some(d) if all_dictionary && !is_id => d.clone(),
+            _ => metadata.clone(),
+        };
         let file = File::open(path).with_context(|| format!("opening {path}"))?;
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata.clone())
-            .with_projection(mask.clone())
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(file, meta)
+            .with_projection(ProjectionMask::columns(parquet_schema, [name]))
             .with_row_groups(vec![group])
             .with_batch_size(65_536)
             .build()?;
-        let mut out = Vec::new();
-        for batch in reader {
-            let batch = batch.with_context(|| format!("reading {path}"))?;
-            let as_strings = |name: &str| -> Result<StringArray> {
-                let col = batch.column_by_name(name).ok_or_else(|| anyhow!("{path} has no column {name:?}"))?;
-                let cast = arrow_cast::cast(col, &DataType::Utf8)
-                    .with_context(|| format!("{path}: cannot read column {name:?} as text"))?;
-                Ok(cast.as_string::<i32>().clone())
-            };
-            let id_values = as_strings(id_column)?;
-            if id_values.null_count() > 0 {
-                bail!("{path}: id column {id_column:?} contains nulls");
-            }
-            out.push((id_values, columns.iter().map(|c| as_strings(c)).collect::<Result<_>>()?));
-        }
-        Ok(out)
-    };
+        let n = metadata.metadata().row_group(group).num_rows() as usize;
+        let as_text = |col: &dyn Array| -> Result<StringArray> {
+            let cast = arrow_cast::cast(col, &DataType::Utf8)
+                .with_context(|| format!("{path}: cannot read column {name:?} as text"))?;
+            Ok(cast.as_string::<i32>().clone())
+        };
 
-    // Decode a few row groups at a time in parallel, then intern them in file
-    // order (one thread per column) so memory stays bounded.
-    let groups: Vec<usize> = (0..metadata.metadata().num_row_groups()).collect();
-    for wave in groups.chunks(rayon::current_num_threads().max(1)) {
-        let span = crate::timing::span("load.decode");
-        let decoded: Vec<Decoded> = wave.par_iter().map(|&g| decode(g)).collect::<Result<_>>()?;
-        drop(span);
-        let span = crate::timing::span("load.ids");
-        for (id_values, _) in decoded.iter().flatten() {
-            for v in id_values.iter().flatten() {
-                ids.push(v);
-            }
-        }
-        drop(span);
-        let _span = crate::timing::span("load.intern");
-        interners.par_iter_mut().enumerate().for_each(|(c, interner)| {
-            for (_, arrays) in decoded.iter().flatten() {
-                interner.ids.reserve(arrays[c].len());
-                for v in arrays[c].iter() {
-                    interner.push(v);
+        if is_id {
+            let mut ints: Vec<i64> = Vec::new();
+            let mut strs = StrArena::default();
+            for batch in reader {
+                let batch = batch.with_context(|| format!("reading {path}"))?;
+                let col = batch.column(0);
+                if col.null_count() > 0 {
+                    bail!("{path}: id column {id_column:?} contains nulls");
+                }
+                let integer = matches!(
+                    col.data_type(),
+                    DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 | DataType::UInt8 | DataType::UInt16 | DataType::UInt32
+                );
+                if integer && strs.len() == 0 {
+                    let cast = arrow_cast::cast(col, &DataType::Int64)?;
+                    ints.extend_from_slice(cast.as_primitive::<arrow_array::types::Int64Type>().values());
+                } else {
+                    for v in as_text(col)?.iter().flatten() {
+                        strs.push(v);
+                    }
                 }
             }
+            return Ok(if strs.len() == 0 { Decoded::IntIds(ints) } else { Decoded::StrIds(strs) });
+        }
+
+        let mut chunk = Chunk { dict: Interner::new(lowercase), ids: Vec::with_capacity(n) };
+        const UNSEEN: u32 = u32::MAX - 1;
+        // Local id of each entry of the dictionary the current batches share.
+        let mut entry_ids: Vec<u32> = Vec::new();
+        let mut entries: Option<ArrayRef> = None;
+        for batch in reader {
+            let batch = batch.with_context(|| format!("reading {path}"))?;
+            let col = batch.column(0);
+            match col.as_any().downcast_ref::<Int32DictionaryArray>() {
+                Some(dictionary) => {
+                    #[cfg(test)]
+                    tests::DICTIONARY_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let same = entries.as_ref().is_some_and(|e| Arc::ptr_eq(e, dictionary.values()));
+                    if !same {
+                        entries = Some(dictionary.values().clone());
+                        entry_ids.clear();
+                        entry_ids.resize(dictionary.values().len(), UNSEEN);
+                    }
+                    let values = as_text(dictionary.values().as_ref())?;
+                    let keys = dictionary.keys();
+                    for (i, &key) in keys.values().iter().enumerate() {
+                        if keys.is_null(i) {
+                            chunk.ids.push(NULL);
+                            continue;
+                        }
+                        let key = key as usize;
+                        let mut id = entry_ids[key];
+                        if id == UNSEEN {
+                            id = chunk.dict.intern(values.is_valid(key).then(|| values.value(key)));
+                            entry_ids[key] = id;
+                        } else if id != NULL {
+                            chunk.dict.counts[id as usize] += 1;
+                        }
+                        chunk.ids.push(id);
+                    }
+                }
+                None => {
+                    #[cfg(test)]
+                    tests::TEXT_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for v in as_text(col.as_ref())?.iter() {
+                        let id = chunk.dict.intern(v);
+                        chunk.ids.push(id);
+                    }
+                }
+            }
+        }
+        Ok(Decoded::Column(chunk))
+    };
+
+    let stride = columns.len();
+    let groups: Vec<usize> = (0..metadata.metadata().num_row_groups()).collect();
+    let file_rows: usize = groups.iter().map(|&g| metadata.metadata().row_group(g).num_rows() as usize).sum();
+    rows.reserve(file_rows * stride);
+    let ids_before = ids.len();
+    let mut done = 0usize;
+
+    // A few row groups at a time, so memory stays bounded: decode every
+    // (row group, column) in parallel, merge the local dictionaries into the
+    // column's dictionary in file order (so ids are in order of first
+    // appearance), then translate the rows in parallel.
+    for wave in groups.chunks(rayon::current_num_threads().max(1)) {
+        let span = crate::timing::span("load.decode");
+        let tasks: Vec<(usize, usize)> = wave.iter().flat_map(|&g| (0..=stride).map(move |c| (g, c))).collect();
+        let mut decoded: Vec<Option<Decoded>> =
+            tasks.par_iter().with_max_len(1).map(|&(g, c)| decode(g, c).map(Some)).collect::<Result<_>>()?;
+        drop(span);
+
+        let span = crate::timing::span("load.ids");
+        for w in 0..wave.len() {
+            match decoded[w * (stride + 1) + stride].take() {
+                Some(Decoded::IntIds(ints)) => ids.extend_ints(&ints),
+                Some(Decoded::StrIds(strs)) => strs.iter().for_each(|s| ids.push_str(s)),
+                _ => unreachable!(),
+            }
+        }
+        drop(span);
+
+        let span = crate::timing::span("load.merge");
+        // chunks[w][c], remaps[c][w]
+        let chunks: Vec<Vec<Chunk>> = decoded
+            .chunks_mut(stride + 1)
+            .map(|group| {
+                group[..stride]
+                    .iter_mut()
+                    .map(|d| match d.take() {
+                        Some(Decoded::Column(chunk)) => chunk,
+                        _ => unreachable!(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let wave_rows: usize = chunks.iter().map(|group| group.first().map_or(0, |chunk| chunk.ids.len())).sum();
+        let remaps: Vec<Vec<Vec<u32>>> = interners
+            .par_iter_mut()
+            .enumerate()
+            .map(|(c, interner)| {
+                // Size the table once for what the rest of the file will bring,
+                // going by this wave, instead of regrowing it wave after wave.
+                let distinct: usize = chunks.iter().map(|group| group[c].dict.arena.len()).sum();
+                let expected = (distinct as f64 * (file_rows - done) as f64 / wave_rows.max(1) as f64) as usize;
+                let hashes = &interner.hashes;
+                interner.table.reserve(expected.min(file_rows - done), |&id| hashes[id as usize]);
+                chunks.iter().map(|group| interner.absorb(&group[c].dict)).collect()
+            })
+            .collect();
+        drop(span);
+
+        let _span = crate::timing::span("load.fill");
+        let spare = Uninit::new(&mut rows.spare_capacity_mut()[done * stride..file_rows * stride]);
+        let mut starts = Vec::with_capacity(wave.len());
+        let mut start = 0usize;
+        for group in &chunks {
+            let n = group.first().map_or(0, |chunk| chunk.ids.len());
+            if group.iter().any(|chunk| chunk.ids.len() != n) {
+                bail!("{path}: columns of a row group differ in length");
+            }
+            starts.push(start);
+            start += n;
+        }
+        if done + wave_rows > file_rows {
+            bail!("{path}: more rows than its metadata declares");
+        }
+        const STEP: usize = 16_384;
+        chunks.par_iter().enumerate().for_each(|(w, group)| {
+            let n = group.first().map_or(0, |chunk| chunk.ids.len());
+            (0..n.div_ceil(STEP)).into_par_iter().for_each(|step| {
+                let range = step * STEP..((step + 1) * STEP).min(n);
+                for (c, chunk) in group.iter().enumerate() {
+                    let remap = &remaps[c][w];
+                    for i in range.clone() {
+                        let id = chunk.ids[i];
+                        let global = if id == NULL { NULL } else { remap[id as usize] };
+                        // Every (row, column) slot is written by exactly one task.
+                        unsafe { spare.write((starts[w] + i) * stride + c, global) };
+                    }
+                }
+            });
         });
+        done += wave_rows;
     }
+    if done != file_rows || ids.len() != ids_before + file_rows {
+        bail!("{path}: fewer rows than its metadata declares");
+    }
+    // Every slot of the file's rows was initialised above.
+    unsafe { rows.set_len(rows.len() + file_rows * stride) };
     Ok(())
 }
 
@@ -364,8 +635,9 @@ fn load_csv(
     path: &str,
     id_column: &str,
     columns: &[String],
-    ids: &mut StrArena,
+    ids: &mut IdBuilder,
     interners: &mut [Interner],
+    rows: &mut Vec<u32>,
 ) -> Result<()> {
     let mut reader = csv::ReaderBuilder::new().from_path(path).with_context(|| format!("opening {path}"))?;
     let headers = reader.headers().with_context(|| format!("reading {path}"))?.clone();
@@ -381,10 +653,103 @@ fn load_csv(
         if id.is_empty() {
             bail!("{path}: id column {id_column:?} is empty on line {}", record.position().map_or(0, |p| p.line()));
         }
-        ids.push(id);
+        ids.push_str(id);
         for (interner, &idx) in interners.iter_mut().zip(&col_idx) {
-            interner.push(record.get(idx));
+            rows.push(interner.intern(record.get(idx)));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, RecordBatch};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterProperties;
+    use parquet::schema::types::ColumnPath;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Batches read through the file's dictionary / as plain text.
+    pub static DICTIONARY_BATCHES: AtomicUsize = AtomicUsize::new(0);
+    pub static TEXT_BATCHES: AtomicUsize = AtomicUsize::new(0);
+
+    /// The Parquet loader (per-chunk dictionaries merged in file order) must
+    /// produce exactly what interning the rows one by one produces: the same
+    /// ids in order of first appearance, values, counts and record ids.
+    #[test]
+    fn parquet_load_matches_row_by_row_interning() {
+        let mut state = 11u64;
+        let mut next = move |n: u64| {
+            state = crate::blocking::mix64(state);
+            state % n
+        };
+        let n = 20_000usize;
+        // Low cardinality with blanks, padding and mixed case; high cardinality; nulls in both.
+        let low: Vec<Option<String>> = (0..n)
+            .map(|_| match next(10) {
+                0 => None,
+                1 => Some("  ".to_string()),
+                2 => Some(format!(" Name{} ", next(50))),
+                _ => Some(format!("name{}", next(50))),
+            })
+            .collect();
+        let high: Vec<Option<String>> =
+            (0..n).map(|_| (next(20) != 0).then(|| format!("user{}@example.org", next(15_000)))).collect();
+        let ids: Vec<i64> = (0..n as i64).map(|i| i * 3 + 7).collect();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("unique_id", DataType::Int64, false),
+            Field::new("low", DataType::Utf8, true),
+            Field::new("high", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(StringArray::from(low.clone())),
+                Arc::new(StringArray::from(high.clone())),
+            ],
+        )
+        .unwrap();
+
+        for (case, lowercase) in [(0, false), (1, true), (2, false)] {
+            let path = std::env::temp_dir().join(format!("ferrolink_load_test_{}_{case}.parquet", std::process::id()));
+            // Several row groups; case 2 stores `high` without a dictionary and
+            // forces `low` to fall back from its dictionary part-way through.
+            let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(3_000));
+            if case == 2 {
+                props = props
+                    .set_column_dictionary_enabled(ColumnPath::from("high"), false)
+                    .set_dictionary_page_size_limit(64)
+                    .set_data_page_row_count_limit(500);
+            }
+            let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema.clone(), Some(props.build())).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let path_str = path.to_string_lossy().into_owned();
+            let columns = ["low".to_string(), "high".to_string()];
+            let ds = load(&[path_str.clone()], &[path_str], "unique_id", &columns, lowercase).unwrap();
+            std::fs::remove_file(&path).unwrap();
+
+            let mut expected: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase)).collect();
+            let mut expected_rows = Vec::new();
+            for i in 0..n {
+                expected_rows.push(expected[0].intern(low[i].as_deref()));
+                expected_rows.push(expected[1].intern(high[i].as_deref()));
+            }
+            assert_eq!(ds.n, n);
+            assert_eq!(ds.rows, expected_rows, "case {case}");
+            assert!(matches!(&ds.ids, Ids::Int(v) if *v == ids));
+            for (col, want) in ds.columns.iter().zip(expected) {
+                assert_eq!(col.values.iter().collect::<Vec<_>>(), want.arena.iter().collect::<Vec<_>>(), "case {case}");
+                assert_eq!(col.counts, want.counts, "case {case}");
+            }
+            assert!(ds.rows.contains(&NULL));
+        }
+        // Both ways of reading a text column were exercised.
+        assert!(DICTIONARY_BATCHES.load(Ordering::Relaxed) > 0);
+        assert!(TEXT_BATCHES.load(Ordering::Relaxed) > 0);
+    }
 }
