@@ -161,6 +161,50 @@ struct Compiled {
     signatures: Vec<Signature>,
     /// Every level is `exact`: two different values always land on "else".
     exact_only: bool,
+    /// What a pair's bounds must allow for any level to be possible at all.
+    loosest: Loosest,
+}
+
+/// The most lenient threshold of each kind among a comparison's levels. A
+/// pair whose bounds fall short of all of them is "else" without looking at
+/// the levels one by one.
+struct Loosest {
+    /// False when some level cannot be ruled out by bounds (numeric levels).
+    bounded: bool,
+    /// Largest edit-distance threshold, if any level has one.
+    edits: Option<u32>,
+    /// Smallest Jaro threshold.
+    jaro: Option<f64>,
+    /// Smallest Jaro-Winkler threshold.
+    jaro_winkler: Option<f64>,
+}
+
+impl Loosest {
+    fn new(levels: &[Level]) -> Loosest {
+        let mut loosest = Loosest { bounded: true, edits: None, jaro: None, jaro_winkler: None };
+        for level in levels {
+            match *level {
+                Level::Exact => {}
+                Level::Levenshtein(max) | Level::DamerauLevenshtein(max) => {
+                    loosest.edits = Some(loosest.edits.map_or(max, |m| m.max(max)));
+                }
+                Level::Jaro(t) => loosest.jaro = Some(loosest.jaro.map_or(t, |m| m.min(t))),
+                Level::JaroWinkler(t) => loosest.jaro_winkler = Some(loosest.jaro_winkler.map_or(t, |m| m.min(t))),
+                Level::AbsDiff(_) | Level::DaysWithin(_) => loosest.bounded = false,
+            }
+        }
+        loosest
+    }
+
+    /// True when `bounds` rule out every level.
+    #[inline(always)]
+    fn rules_out(&self, bounds: &Bounds) -> bool {
+        self.bounded
+            && bounds.usable
+            && self.edits.is_none_or(|max| bounds.min_edits() > max)
+            && self.jaro.is_none_or(|t| bounds.max_jaro() < t - BOUND_SLACK)
+            && self.jaro_winkler.is_none_or(|t| bounds.max_jaro_winkler() < t - BOUND_SLACK)
+    }
 }
 
 pub struct Comparer<'a> {
@@ -295,6 +339,7 @@ impl<'a> Comparer<'a> {
                 text,
                 signatures,
                 exact_only: c.levels.iter().all(|l| *l == Level::Exact),
+                loosest: Loosest::new(&c.levels),
             });
         }
         let radices: Vec<u64> = comps.iter().map(|c| c.levels.len() as u64 + 2).collect();
@@ -453,7 +498,8 @@ impl<'a> Comparer<'a> {
     /// Level for two present, different values. `give_up(i)` is asked before
     /// level `i` is tested (and before settling on "else", `i == levels.len()`):
     /// when it says that neither level `i` nor any later one is of interest,
-    /// the answer is `None` and the remaining metrics are not computed.
+    /// the answer is `None` and the remaining metrics are not computed. Once
+    /// it has said so for a level it must say so for every later one.
     #[inline(always)]
     fn level_of_distinct(
         &self,
@@ -464,7 +510,16 @@ impl<'a> Comparer<'a> {
         give_up: impl Fn(usize) -> bool,
     ) -> Option<u8> {
         let n = c.levels.len() as u8;
+        if give_up(0) {
+            return None;
+        }
         let bounds = if self.filter { bounds() } else { Bounds::NONE };
+        // The common case: nothing but "else" is possible. (`give_up` only
+        // ever goes from false to true as the level index grows, so asking it
+        // about "else" alone gives the same answer as asking level by level.)
+        if c.loosest.rules_out(&bounds) {
+            return if give_up(n as usize) { None } else { Some(n) };
+        }
         let (mut max_jaro, mut max_jw) = (f64::NAN, f64::NAN);
         let (mut jaro, mut jw) = (f64::NAN, f64::NAN);
         let (mut lev, mut dl) = (u32::MAX, u32::MAX);
