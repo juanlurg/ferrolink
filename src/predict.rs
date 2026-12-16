@@ -7,13 +7,14 @@ use std::sync::mpsc;
 use anyhow::{Result, bail};
 use arrow_array::{ArrayRef, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use rayon::prelude::*;
 
 use crate::blocking::{BlockIndex, IndexCache, PairScan, PairVisitor};
 use crate::compare::{Comparer, Gathered};
 use crate::config::{LinkType, Model, describe_rule};
 use crate::data::{Dataset, Ids, NULL};
 use crate::log;
-use crate::sink::Sink;
+use crate::sink::{ROW_GROUP_ROWS, Sink};
 
 pub struct PredictOptions {
     /// Where to write scored pairs (`.parquet` or `.csv`); `None` skips it.
@@ -430,7 +431,8 @@ fn id_array(ids: &Ids, records: impl Iterator<Item = u32>) -> ArrayRef {
 
 pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut IndexCache) -> Result<PredictStats> {
     let settings = &model.settings;
-    let cmp = Comparer::new(ds, settings)?;
+    let cmp = cache.comparer(settings)?;
+    let cmp = &*cmp;
     let write_weight = probability_to_weight(opts.threshold) as f32;
     let cluster_weight = probability_to_weight(opts.cluster_threshold) as f32;
     // Workers pass on every pair the writer or the clustering needs.
@@ -439,7 +441,9 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
         (None, Some(_)) => cluster_weight,
         _ => write_weight,
     };
-    let mut scorer = Scorer::new(ds, &cmp, model, keep_weight);
+    let span = crate::timing::span("predict.scorer");
+    let mut scorer = Scorer::new(ds, cmp, model, keep_weight);
+    drop(span);
     if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
         bail!("the model contains invalid probabilities");
     }
@@ -464,7 +468,7 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
 
     let mut indexes: Vec<Arc<BlockIndex>> = Vec::new();
     for rule in &settings.blocking_rules {
-        let index = crate::timed("predict_index", || cache.get(rule))?;
+        let index = cache.get(rule)?;
         let stats = index.stats(settings.max_block_size);
         log!(
             "blocking on [{}]: {} pairs, largest block {} records{}",
@@ -490,13 +494,17 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     let (kept, uf) = std::thread::scope(|scope| -> Result<(u64, Option<UnionFind>)> {
         // A single writer thread turns kept pairs into output batches and
         // cluster merges while the worker threads keep comparing.
-        let cmp_ref = &cmp;
+        let cmp_ref = cmp;
         let schema = schema.clone();
         let writer = scope.spawn(move || -> Result<(u64, Option<UnionFind>)> {
             let mut uf = opts.clusters.as_ref().map(|_| UnionFind { parent: (0..ds.n as u32).collect() });
             let mut kept = 0u64;
             let mut levels = vec![0u8; cmp_ref.len()];
+            let thread_cpu = crate::timing::thread_cpu_seconds;
+            let (mut t_union, mut t_batch, mut t_write) = (0.0, 0.0, 0.0);
+            let cpu_start = thread_cpu();
             for mut rows in rx {
+                let t0 = thread_cpu();
                 if let Some(uf) = &mut uf {
                     for &(a, b, w, _) in &rows {
                         if w >= cluster_weight {
@@ -504,6 +512,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         }
                     }
                 }
+                t_union += thread_cpu() - t0;
+                let t0 = thread_cpu();
                 rows.retain(|r| r.2 >= write_weight);
                 kept += rows.len() as u64;
                 let Some(sink) = &mut sink else { continue };
@@ -538,14 +548,25 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         columns.push(Arc::new(Int8Array::from(g)));
                     }
                 }
-                sink.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+                let batch = RecordBatch::try_new(schema.clone(), columns)?;
+                t_batch += thread_cpu() - t0;
+                let t0 = thread_cpu();
+                sink.write(&batch)?;
+                t_write += thread_cpu() - t0;
             }
+            let t0 = thread_cpu();
             if let Some(sink) = sink {
                 sink.finish()?;
             }
+            crate::timing::add("predict.writer_thread.union", 0.0, t_union);
+            crate::timing::add("predict.writer_thread.batch", 0.0, t_batch);
+            crate::timing::add("predict.writer_thread.encode", 0.0, t_write);
+            crate::timing::add("predict.writer_thread.finish", 0.0, thread_cpu() - t0);
+            crate::timing::add("predict.writer_thread.total", 0.0, thread_cpu() - cpu_start);
             Ok((kept, uf))
         });
 
+        let span = crate::timing::span("predict.scan");
         for (i, index) in indexes.iter().enumerate() {
             let scan = PairScan {
                 ds,
@@ -555,46 +576,60 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 max_block: settings.max_block_size,
                 sample: None,
             };
-            let visitor = ScorePairs { cmp: &cmp, scorer: &scorer, keep_weight, tx: &tx };
-            let last = crate::timed("predict_scan", || {
-                scan.fold_with(&cmp, &visitor, |mut x, mut y| {
+            let visitor = ScorePairs { cmp, scorer: &scorer, keep_weight, tx: &tx };
+            let last = {
+                scan.fold_with(cmp, &visitor, |mut x, mut y| {
                     y.flush();
                     x.compared += y.compared;
                     x
                 })
-            });
+            };
             if let Some(mut last) = last {
                 last.flush();
                 stats.pairs_compared += last.compared;
             }
         }
         drop(tx);
+        drop(span);
+        let _span = crate::timing::span("predict.writer_drain");
         writer.join().expect("writer thread panicked")
     })?;
     stats.pairs_kept = kept;
 
-    if let (Some(path), Some(mut uf)) = (&opts.clusters, uf) {
-        let roots: Vec<u32> = (0..ds.n as u32).map(|r| uf.find(r)).collect();
+    if let (Some(path), Some(uf)) = (&opts.clusters, uf) {
+        let span = crate::timing::span("predict.cluster_roots");
+        // A record's parent never has a larger index, so one forward pass
+        // resolves every root.
+        let mut roots = uf.parent;
+        for r in 0..ds.n {
+            let parent = roots[r] as usize;
+            if parent != r {
+                roots[r] = roots[parent];
+            }
+        }
         let mut sizes = vec![0u32; ds.n];
         for &r in &roots {
             sizes[r as usize] += 1;
         }
-        stats.clusters = sizes.iter().filter(|&&s| s > 0).count() as u64;
-        stats.records_in_multi_record_clusters = sizes.iter().filter(|&&s| s > 1).map(|&s| s as u64).sum();
+        stats.clusters = sizes.par_iter().filter(|&&s| s > 0).count() as u64;
+        stats.records_in_multi_record_clusters = sizes.par_iter().filter(|&&s| s > 1).map(|&s| s as u64).sum();
+        drop(sizes);
 
+        drop(span);
+        let _span = crate::timing::span("predict.cluster_write");
         let schema = Arc::new(Schema::new(vec![id_field("unique_id", &ds.ids), id_field("cluster_id", &ds.ids)]));
         let mut sink = Sink::create(path, schema.clone())?;
-        for start in (0..ds.n).step_by(1 << 20) {
-            let end = (start + (1 << 20)).min(ds.n);
-            let batch = RecordBatch::try_new(
+        sink.write_groups(ds.n.div_ceil(ROW_GROUP_ROWS), |group| {
+            let start = group * ROW_GROUP_ROWS;
+            let end = (start + ROW_GROUP_ROWS).min(ds.n);
+            Ok(RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     id_array(&ds.ids, start as u32..end as u32),
                     id_array(&ds.ids, roots[start..end].iter().copied()),
                 ],
-            )?;
-            sink.write(&batch)?;
-        }
+            )?)
+        })?;
         sink.finish()?;
     }
     Ok(stats)

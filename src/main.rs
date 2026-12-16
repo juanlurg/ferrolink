@@ -9,6 +9,7 @@ mod metrics;
 mod predict;
 mod remote;
 mod sink;
+mod timing;
 mod train;
 
 use std::sync::OnceLock;
@@ -31,22 +32,6 @@ macro_rules! log {
     ($($arg:tt)*) => {
         eprintln!("[{:8.2}s] {}", $crate::elapsed(), format!($($arg)*))
     };
-}
-
-/// Time spent in finer-grained stages, reported in the summary as `<stage>_seconds`.
-static STAGES: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
-
-/// Runs `f`, adding the time it took to `stage`.
-pub fn timed<T>(stage: &'static str, f: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let out = f();
-    let seconds = start.elapsed().as_secs_f64();
-    let mut stages = STAGES.lock().unwrap();
-    match stages.iter_mut().find(|(name, _)| *name == stage) {
-        Some((_, total)) => *total += seconds,
-        None => stages.push((stage, seconds)),
-    }
-    out
 }
 
 pub fn elapsed() -> f64 {
@@ -151,8 +136,10 @@ impl Summary {
     /// Runs `f`, recording how long it took under `<stage>_seconds`.
     fn time<T>(&mut self, stage: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let start = Instant::now();
+        let cpu = timing::cpu_seconds();
         let out = f()?;
         self.set(&format!("{stage}_seconds"), (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+        self.set(&format!("{stage}_cpu_seconds"), ((timing::cpu_seconds() - cpu) * 1000.0).round() / 1000.0);
         Ok(out)
     }
 }
@@ -255,10 +242,8 @@ fn main() -> Result<()> {
         }
     }
     summary.time("upload", || staging.finish())?;
-    for (stage, seconds) in STAGES.lock().unwrap().iter() {
-        summary.set(&format!("{stage}_seconds"), (seconds * 1000.0).round() / 1000.0);
-    }
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);
+    summary.set("detail", timing::detail());
     println!("{}", serde_json::Value::Object(summary.0));
     Ok(())
 }

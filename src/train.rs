@@ -278,7 +278,8 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Result<Model> {
-    let cmp = Comparer::new(ds, settings)?;
+    let cmp = indexes.comparer(settings)?;
+    let cmp = &*cmp;
     let n_cmp = cmp.len();
     let cfg = &settings.training;
     let all_pairs = total_pairs(ds, settings.link_type);
@@ -287,8 +288,10 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
     }
 
     // --- u: random pairs -------------------------------------------------
-    let hist = Hist::new(&cmp, &crate::timed("train_u", || random_pair_counts(ds, &cmp, settings)));
-    let u = level_shares(&hist, &cmp);
+    let span = crate::timing::span("train.u_scan");
+    let hist = Hist::new(cmp, &random_pair_counts(ds, cmp, settings));
+    drop(span);
+    let u = level_shares(&hist, cmp);
     log!("estimated u from {} random pairs", hist.total() as u64);
 
     // --- m: one EM session per blocking rule -------------------------------
@@ -307,7 +310,7 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
     let mut sessions: Vec<Session> = Vec::new();
     for rule in em_rules {
         let name = describe_rule(rule);
-        let index = crate::timed("train_index", || indexes.get(rule))?;
+        let index = indexes.get(rule)?;
         let stats = index.stats(settings.max_block_size);
         let active: Vec<bool> = (0..n_cmp).map(|k| !index.columns.contains(&cmp.column(k))).collect();
         if !active.iter().any(|&a| a) {
@@ -327,16 +330,18 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             max_block: settings.max_block_size,
             sample: (rate < 1.0).then_some((rate, cfg.seed)),
         };
-        let counts = crate::timed("train_em_scan", || {
-            // A session ignores the comparisons on the columns it blocks on,
-            // so their levels are not worked out at all.
-            scan.fold_with(&cmp, &CountPatterns { cmp: &cmp, active: &active }, |mut x, y| {
+        let span = crate::timing::span("train.em_scan");
+        // A session ignores the comparisons on the columns it blocks on,
+        // so their levels are not worked out at all.
+        let counts = scan
+            .fold_with(cmp, &CountPatterns { cmp, active: &active }, |mut x, y| {
                 x.counts.merge(y.counts);
                 x
             })
-        })
-        .map_or_else(|| PatternCounts::new(cmp.n_patterns), |state| state.counts);
-        let hist = Hist::new(&cmp, &counts);
+            .map_or_else(|| PatternCounts::new(cmp.n_patterns), |state| state.counts);
+        drop(span);
+        let _span = crate::timing::span("train.em_iterate");
+        let hist = Hist::new(cmp, &counts);
         let seen = hist.total();
         if seen == 0.0 {
             log!("EM on [{name}]: skipped, no pairs");
