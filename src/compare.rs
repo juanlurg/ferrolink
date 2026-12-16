@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::blocking::Gather;
 use crate::config::{Level, Settings};
-use crate::data::{ByteArena, Dataset, NULL};
+use crate::data::{ByteArena, Dataset, NULL, Stored};
 use crate::metrics;
 
 /// Cheap summary of one distinct value, enough to prove most non-matching
@@ -335,8 +335,94 @@ pub fn parse_days_strict(s: &str) -> f64 {
     (era * 146_097 + doe - 719_468) as f64
 }
 
+/// 2^53: every integer of smaller magnitude is a 64-bit float, and their
+/// differences are exact.
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// With `raw_values` the promise is SQL (Splink/DuckDB) semantics, and the
+/// model file cannot show everything that promise depends on. This refuses
+/// the inputs for which ferrolink would score differently from Splink.
+fn check_raw_input(ds: &Dataset, settings: &Settings) -> Result<()> {
+    for c in &settings.comparisons {
+        let column = &ds.columns[ds.column_index(&c.column)?];
+        // Splink reads a `tf_<column>` column of the input in place of the
+        // frequencies it would compute.
+        let tf_column = format!("tf_{}", c.column);
+        if c.term_frequency && ds.input_columns.iter().any(|name| *name == tf_column) {
+            bail!(
+                "comparison on {:?} uses term frequencies and the input has a column {tf_column:?}: Splink would take the \
+                 frequencies from that column, ferrolink computes them from the data, so the scores would differ. Drop or \
+                 rename {tf_column:?} in the input (raw_values is on: scores are meant to equal Splink's)",
+                c.column
+            );
+        }
+        if !c.levels.iter().any(|l| matches!(l, Level::AbsDiff(_))) {
+            continue;
+        }
+        // Splink subtracts in the column's own type; ferrolink in 64-bit
+        // floats. The two agree for integers and doubles only.
+        let numbers = || column.values.iter().map(|v| (v, v.parse::<f64>().unwrap_or(f64::NAN)));
+        match column.stored {
+            Stored::Double => {}
+            Stored::Integer | Stored::Csv => {
+                if let Some((v, _)) = numbers().find(|(_, x)| !x.is_finite()) {
+                    bail!(
+                        "comparison on {:?} has abs_diff levels but the value {v:?} is not a number; with raw_values the \
+                         column must hold numbers only (Splink subtracts the values as numbers)",
+                        c.column
+                    );
+                }
+                if let Some((v, _)) = numbers().find(|(_, x)| x.abs() >= MAX_EXACT_INTEGER) {
+                    bail!(
+                        "comparison on {:?} has abs_diff levels and the value {v} is not below 2^53 in magnitude, where ferrolink's 64-bit \
+                         floating-point subtraction is no longer exact (raw_values is on: scores are meant to equal Splink's)",
+                        c.column
+                    );
+                }
+            }
+            Stored::Text | Stored::Other => bail!(
+                "comparison on {:?} has abs_diff levels but the column is stored as {}. With raw_values, abs_diff is \
+                 supported on signed integer and DOUBLE columns only: Splink subtracts in the column's own type (FLOAT, \
+                 DECIMAL, DATE, ...), ferrolink in 64-bit floats, and pairs on a threshold would score differently. Cast \
+                 the column to DOUBLE (or an integer type) in the input",
+                c.column,
+                column.stored_as
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// With `raw_values`: the first value of the column for which two records
+/// holding that same value would NOT land on the comparison's first level in
+/// SQL. ferrolink puts identical values on the first level without evaluating
+/// it, so such a value must not occur.
+fn identical_values_missing_first_level<'v>(
+    level: &Level,
+    values: &'v crate::data::StrArena,
+    numeric: &[f64],
+    invalid_as_null: bool,
+) -> Option<&'v str> {
+    let fails = |(id, v): &(usize, &str)| -> bool {
+        match *level {
+            // Equal strings are zero edits apart.
+            Level::Exact | Level::Levenshtein(_) | Level::DamerauLevenshtein(_) => false,
+            // DuckDB's jaro(_winkler)_similarity is 1 for equal strings, except 0 for two empty ones.
+            Level::Jaro(t) | Level::JaroWinkler(t) => !(if v.is_empty() { 0.0 } else { 1.0 } >= t),
+            // inf - inf and NaN - NaN are NaN, which is not below any threshold.
+            Level::AbsDiff(x) => !(numeric[*id].is_finite() && 0.0 <= x),
+            // A value that is not a date makes the difference NULL (unless it counts as missing anyway).
+            Level::DaysWithin(x) => !((!numeric[*id].is_nan() || invalid_as_null) && 0.0 <= x),
+        }
+    };
+    values.iter().enumerate().find(fails).map(|(_, v)| v)
+}
+
 impl<'a> Comparer<'a> {
     pub fn new(ds: &'a Dataset, settings: &Settings) -> Result<Comparer<'a>> {
+        if ds.raw {
+            check_raw_input(ds, settings)?;
+        }
         let mut comps = Vec::new();
         for c in &settings.comparisons {
             let col = ds.column_index(&c.column)?;
@@ -355,6 +441,28 @@ impl<'a> Comparer<'a> {
             } else {
                 Vec::new()
             };
+            if ds.raw {
+                if let Some(v) = identical_values_missing_first_level(&c.levels[0], values, &numeric, c.invalid_dates_as_null) {
+                    let why = match c.levels[0] {
+                        Level::Jaro(_) | Level::JaroWinkler(_) => {
+                            "DuckDB's similarity of two empty strings is 0, and no pair reaches a threshold above 1"
+                        }
+                        Level::DaysWithin(_) => {
+                            "the difference of two values that are not dates is NULL (and nothing is below a negative threshold)"
+                        }
+                        _ => "the difference of two infinite or not-a-number values is not below any threshold",
+                    };
+                    bail!(
+                        "comparison on {:?}: its first level is `{}`, and two records that both hold the value {v:?} do not \
+                         satisfy it in Splink ({why}). ferrolink puts identical values on the first level without evaluating \
+                         it, so this model would not be scored exactly as Splink scores it (raw_values is on). Put an exact \
+                         match level first{}",
+                        c.column,
+                        c.levels[0].label(),
+                        if matches!(c.levels[0], Level::DaysWithin(_)) { ", or use invalid_dates_as_null" } else { "" }
+                    );
+                }
+            }
             let lev_max = c.levels.iter().filter_map(|l| if let Level::Levenshtein(n) = l { Some(*n) } else { None });
 
             let fuzzy = c.levels.iter().any(|l| {
@@ -1157,5 +1265,108 @@ mod tests {
             let want: u64 = (0..cmp.len()).map(|k| expected(k, pair[0], pair[1]) as u64 * cmp.mults[k]).sum();
             assert_eq!(pattern, want);
         }
+    }
+
+    fn raw_dataset(names: &[&str], rows: &[&[Option<&str>]]) -> Dataset {
+        let table: Vec<Vec<Option<String>>> = rows.iter().map(|r| r.iter().map(|v| v.map(str::to_string)).collect()).collect();
+        Dataset::from_table_as(names, &table, &vec![0; table.len()], true)
+    }
+
+    fn settings_for(comparisons: serde_json::Value) -> Settings {
+        serde_json::from_value(serde_json::json!({"raw_values": true, "blocking_rules": [["v"]], "comparisons": comparisons})).unwrap()
+    }
+
+    /// With `raw_values`, identical values are only put on the first level
+    /// when SQL would put them there too; otherwise the model is refused.
+    #[test]
+    fn raw_first_level_must_hold_for_identical_values() {
+        let error = |ds: &Dataset, comparisons: serde_json::Value| -> Option<String> {
+            Comparer::new(ds, &settings_for(comparisons)).err().map(|e| e.to_string())
+        };
+        let with_empty = raw_dataset(&["v"], &[&[Some("ann")], &[Some("")], &[None], &[Some("")]]);
+        let without_empty = raw_dataset(&["v"], &[&[Some("ann")], &[Some("anne")], &[None]]);
+        for level in ["jaro_winkler", "jaro"] {
+            let first = serde_json::json!([{"column": "v", "levels": [{level: 0.7}, "exact"]}]);
+            let message = error(&with_empty, first.clone()).expect("two empty strings are not similar in DuckDB");
+            assert!(message.contains("first level") && message.contains("\"\""), "{message}");
+            assert_eq!(error(&without_empty, first), None);
+            // An exact level in front makes identical values land where SQL puts them.
+            assert_eq!(error(&with_empty, serde_json::json!([{"column": "v", "levels": ["exact", {level: 0.7}]}])), None);
+            // A threshold nothing reaches: identical values are never on that level.
+            assert!(error(&without_empty, serde_json::json!([{"column": "v", "levels": [{level: 1.5}]}])).is_some());
+        }
+        for level in ["levenshtein", "damerau_levenshtein"] {
+            assert_eq!(error(&with_empty, serde_json::json!([{"column": "v", "levels": [{level: 1}]}])), None);
+        }
+        // Native semantics (no raw_values) keep the documented shortcut.
+        let native = Dataset::from_table(&["v"], &[vec![Some("ann".to_string())], vec![Some("x".to_string())]], &[0, 0]);
+        let native_settings: Settings = serde_json::from_value(serde_json::json!({
+            "blocking_rules": [["v"]],
+            "comparisons": [{"column": "v", "strict_dates": true, "levels": [{"days_within": 1}]}, {"column": "v", "levels": [{"jaro": 0.9}]}],
+        }))
+        .unwrap();
+        assert!(Comparer::new(&native, &native_settings).is_ok());
+
+        // Date differences: a value that is not a date has no difference to itself.
+        let dates = raw_dataset(&["v"], &[&[Some("2020-01-31")], &[Some("2020-02-31")], &[Some("2020-2-1")]]);
+        let good_dates = raw_dataset(&["v"], &[&[Some("2020-01-31")], &[Some(" 2020-2-1 ")]]);
+        let first = serde_json::json!([{"column": "v", "strict_dates": true, "levels": [{"days_within": 1}, {"days_within": 365}]}]);
+        let message = error(&dates, first.clone()).expect("identical non-dates go to ELSE in Splink");
+        assert!(message.contains("2020-02-31") && message.contains("invalid_dates_as_null"), "{message}");
+        assert_eq!(error(&good_dates, first), None);
+        let as_null = serde_json::json!([{"column": "v", "strict_dates": true, "invalid_dates_as_null": true, "levels": [{"days_within": 1}]}]);
+        assert_eq!(error(&dates, as_null), None);
+        let exact_first = serde_json::json!([{"column": "v", "strict_dates": true, "levels": ["exact", {"days_within": 1}]}]);
+        assert_eq!(error(&dates, exact_first), None);
+
+        // Numbers: inf - inf is not a number.
+        let mut numbers = raw_dataset(&["v"], &[&[Some("1.5")], &[Some("inf")]]);
+        numbers.columns[0].stored = Stored::Double;
+        assert!(error(&numbers, serde_json::json!([{"column": "v", "levels": [{"abs_diff": 1}]}])).is_some());
+        assert_eq!(error(&numbers, serde_json::json!([{"column": "v", "levels": ["exact", {"abs_diff": 1}]}])), None);
+    }
+
+    /// With `raw_values`, abs_diff is only accepted where 64-bit float
+    /// arithmetic equals the column type's own, and an input that brings its
+    /// own term frequencies is refused.
+    #[test]
+    fn raw_input_checks() {
+        let comparisons = serde_json::json!([{"column": "v", "levels": ["exact", {"abs_diff": 0.2}]}]);
+        let check = |stored: Stored, values: &[&str]| -> Option<String> {
+            let rows: Vec<Vec<Option<&str>>> = values.iter().map(|v| vec![Some(*v)]).collect();
+            let rows: Vec<&[Option<&str>]> = rows.iter().map(|r| &r[..]).collect();
+            let mut ds = raw_dataset(&["v"], &rows);
+            ds.columns[0].stored = stored;
+            ds.columns[0].stored_as = format!("{stored:?}");
+            Comparer::new(&ds, &settings_for(comparisons.clone())).err().map(|e| e.to_string())
+        };
+        assert_eq!(check(Stored::Double, &["3.4", "3.6", "NaN", "inf"]), None);
+        assert_eq!(check(Stored::Integer, &["3", "-4", "9007199254740991"]), None);
+        assert!(check(Stored::Integer, &["3", "9007199254740993"]).unwrap().contains("2^53"));
+        assert_eq!(check(Stored::Csv, &["3", "4.5"]), None);
+        assert!(check(Stored::Csv, &["3", "four"]).unwrap().contains("not a number"));
+        for stored in [Stored::Other, Stored::Text] {
+            let message = check(stored, &["3.4", "3.6"]).unwrap();
+            assert!(message.contains("abs_diff") && message.contains("DOUBLE"), "{message}");
+        }
+        // The same data is fine without raw_values (native semantics: text read as numbers).
+        let mut native = Dataset::from_values("v", &["3.4".to_string(), "3.6".to_string()]);
+        native.columns[0].stored = Stored::Other;
+        let mut native_settings = settings_for(comparisons.clone());
+        native_settings.raw_values = false;
+        assert!(Comparer::new(&native, &native_settings).is_ok());
+
+        let tf = serde_json::json!([{"column": "v", "term_frequency": true, "levels": ["exact"]}]);
+        let mut ds = raw_dataset(&["v"], &[&[Some("a")], &[Some("b")]]);
+        assert!(Comparer::new(&ds, &settings_for(tf.clone())).is_ok());
+        ds.input_columns.push("tf_v".into());
+        let message = Comparer::new(&ds, &settings_for(tf)).err().unwrap().to_string();
+        assert!(message.contains("tf_v"), "{message}");
+        // Without term frequencies on that column the extra column does not matter.
+        assert!(Comparer::new(&ds, &settings_for(serde_json::json!([{"column": "v", "levels": ["exact"]}]))).is_ok());
+        ds.raw = false;
+        let mut native_tf = settings_for(serde_json::json!([{"column": "v", "term_frequency": true, "levels": ["exact"]}]));
+        native_tf.raw_values = false;
+        assert!(Comparer::new(&ds, &native_tf).is_ok());
     }
 }

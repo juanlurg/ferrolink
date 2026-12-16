@@ -74,8 +74,28 @@ impl StrArena {
     }
 }
 
+/// How a column is stored in the input files. Only the checks that keep an
+/// imported Splink model exact look at this: values are compared as text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stored {
+    /// Parquet string column.
+    Text,
+    /// Parquet signed integer column (8 to 64 bits).
+    Integer,
+    /// Parquet 64-bit floating-point column.
+    Double,
+    /// A CSV field: text whose type the reader of the file decides.
+    Csv,
+    /// Anything else (32-bit floats, decimals, dates, unsigned integers, ...),
+    /// or files that disagree.
+    Other,
+}
+
 pub struct Column {
     pub name: String,
+    pub stored: Stored,
+    /// The type as the input declares it, for messages.
+    pub stored_as: String,
     /// Distinct values; a record's id indexes into this.
     pub values: StrArena,
     /// Number of records holding each distinct value.
@@ -101,6 +121,46 @@ pub struct Dataset {
     /// Values were loaded as stored (`raw_values`): SQL semantics apply, so
     /// a substring past the end of a value is an empty string, not missing.
     pub raw: bool,
+    /// Name of every column present in the input files, loaded or not.
+    pub input_columns: Vec<String>,
+}
+
+/// What the input files say about themselves, gathered while loading.
+#[derive(Default)]
+struct InputInfo {
+    /// Per loaded column, once a file has been read.
+    stored: Vec<Option<(Stored, String)>>,
+    columns: Vec<String>,
+}
+
+impl InputInfo {
+    fn column(&mut self, name: &str) {
+        if !self.columns.iter().any(|c| c == name) {
+            self.columns.push(name.to_string());
+        }
+    }
+
+    fn stored(&mut self, index: usize, stored: Stored, declared: String) {
+        self.stored[index] = Some(match self.stored[index].take() {
+            Some((s, d)) if s == stored && d == declared => (s, d),
+            Some((s, d)) if s == stored => (s, format!("{d} / {declared}")),
+            Some((_, d)) => (Stored::Other, format!("{d} / {declared}")),
+            None => (stored, declared),
+        });
+    }
+}
+
+fn stored_kind(t: &DataType) -> Stored {
+    match t {
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => Stored::Text,
+        DataType::Dictionary(_, value) => match stored_kind(value) {
+            Stored::Text => Stored::Text,
+            _ => Stored::Other,
+        },
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => Stored::Integer,
+        DataType::Float64 => Stored::Double,
+        _ => Stored::Other,
+    }
 }
 
 impl Dataset {
@@ -129,7 +189,12 @@ impl Dataset {
 
     /// A dataset from in-memory rows; `sources[i]` is the source of row `i`.
     pub fn from_table(names: &[&str], table: &[Vec<Option<String>>], sources: &[u8]) -> Dataset {
-        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false, false)).collect();
+        Dataset::from_table_as(names, table, sources, false)
+    }
+
+    /// Like `from_table`; with `raw` the values are kept as stored.
+    pub fn from_table_as(names: &[&str], table: &[Vec<Option<String>>], sources: &[u8], raw: bool) -> Dataset {
+        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false, raw)).collect();
         let mut rows = Vec::with_capacity(table.len() * names.len());
         for row in table {
             for (interner, value) in interners.iter_mut().zip(row) {
@@ -142,9 +207,10 @@ impl Dataset {
             ids: Ids::Int((0..n as i64).collect()),
             source: sources.to_vec(),
             source_names: (0..=sources.iter().copied().max().unwrap_or(0)).map(|s| format!("source{s}")).collect(),
-            columns: names.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect(),
+            columns: names.iter().zip(interners).map(|(name, it)| it.into_column(name, Stored::Text, "text".into())).collect(),
             rows,
-            raw: false,
+            raw,
+            input_columns: names.iter().map(|n| n.to_string()).collect(),
         }
     }
 }
@@ -359,9 +425,11 @@ impl Interner {
         remaps
     }
 
-    fn into_column(self, name: &str) -> Column {
+    fn into_column(self, name: &str, stored: Stored, stored_as: String) -> Column {
         Column {
             name: name.to_string(),
+            stored,
+            stored_as,
             non_null: self.counts.iter().map(|&c| c as u64).sum(),
             values: self.arena,
             counts: self.counts,
@@ -468,13 +536,14 @@ pub fn load(
     let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::with_shards(lowercase, raw, 64)).collect();
     // Value ids, row-major.
     let mut rows: Vec<u32> = Vec::new();
+    let mut info = InputInfo { stored: vec![None; columns.len()], columns: Vec::new() };
 
     for (src, file) in expand_inputs(inputs)? {
         let before = ids.len();
         if file.ends_with(".parquet") {
-            load_parquet(&file, id_column, columns, &mut ids, &mut interners, &mut rows)?;
+            load_parquet(&file, id_column, columns, &mut ids, &mut interners, &mut rows, &mut info)?;
         } else {
-            load_csv(&file, id_column, columns, &mut ids, &mut interners, &mut rows)?;
+            load_csv(&file, id_column, columns, &mut ids, &mut interners, &mut rows, &mut info)?;
         }
         source.resize(source.len() + (ids.len() - before), src as u8);
     }
@@ -485,8 +554,16 @@ pub fn load(
         bail!("too many records ({n}); the limit is {}", NULL - 1);
     }
     let ids = ids.finish();
-    let columns = columns.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect();
-    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows, raw })
+    let columns = columns
+        .iter()
+        .zip(interners)
+        .zip(info.stored)
+        .map(|((name, it), stored)| {
+            let (stored, declared) = stored.unwrap_or((Stored::Other, "unknown".into()));
+            it.into_column(name, stored, declared)
+        })
+        .collect();
+    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows, raw, input_columns: info.columns })
 }
 
 /// One column of one row group, dictionary-encoded on its own: `ids` index
@@ -527,6 +604,7 @@ fn load_parquet(
     ids: &mut IdBuilder,
     interners: &mut [Interner],
     rows: &mut Vec<u32>,
+    info: &mut InputInfo,
 ) -> Result<()> {
     let file = File::open(path).with_context(|| format!("opening {path}"))?;
     let metadata =
@@ -536,6 +614,13 @@ fn load_parquet(
         if metadata.schema().field_with_name(name).is_err() {
             bail!("{path} has no column {name:?}");
         }
+    }
+    for field in metadata.schema().fields() {
+        info.column(field.name());
+    }
+    for (index, name) in columns.iter().enumerate() {
+        let t = metadata.schema().field_with_name(name)?.data_type();
+        info.stored(index, stored_kind(t), t.to_string());
     }
     let lowercase = interners.first().is_some_and(|i| i.lowercase);
     let raw = interners.first().is_some_and(|i| i.raw);
@@ -592,7 +677,14 @@ fn load_parquet(
         let as_text = |col: &dyn Array| -> Result<StringArray> {
             let cast = arrow_cast::cast(col, &DataType::Utf8)
                 .with_context(|| format!("{path}: cannot read column {name:?} as text"))?;
-            Ok(cast.as_string::<i32>().clone())
+            let text = cast.as_string::<i32>().clone();
+            // SQL compares numbers, where -0.0 equals 0.0; as stored text they
+            // would be two different values.
+            let float = matches!(col.data_type(), DataType::Float16 | DataType::Float32 | DataType::Float64);
+            if raw && float && text.iter().flatten().any(|v| v == "-0.0") {
+                return Ok(text.iter().map(|v| v.map(|v| if v == "-0.0" { "0.0" } else { v })).collect());
+            }
+            Ok(text)
         };
 
         if is_id {
@@ -773,6 +865,7 @@ fn load_csv(
     ids: &mut IdBuilder,
     interners: &mut [Interner],
     rows: &mut Vec<u32>,
+    info: &mut InputInfo,
 ) -> Result<()> {
     let mut reader = csv::ReaderBuilder::new().from_path(path).with_context(|| format!("opening {path}"))?;
     let headers = reader.headers().with_context(|| format!("reading {path}"))?.clone();
@@ -781,6 +874,12 @@ fn load_csv(
     };
     let id_idx = find(id_column)?;
     let col_idx: Vec<usize> = columns.iter().map(|c| find(c)).collect::<Result<_>>()?;
+    for header in headers.iter() {
+        info.column(header.trim());
+    }
+    for index in 0..columns.len() {
+        info.stored(index, Stored::Csv, "CSV text".into());
+    }
 
     let mut record = csv::StringRecord::new();
     while reader.read_record(&mut record).with_context(|| format!("reading {path}"))? {
@@ -944,5 +1043,67 @@ mod tests {
         assert_eq!(names, [some("Ann"), some("Ann"), None, None, some("ann")]);
         let cities: Vec<_> = (0..5).map(|r| value(&trimmed, r, 1)).collect();
         assert_eq!(cities, [None, None, some("York"), some("York"), None]);
+    }
+
+    /// What the raw-mode checks rely on: each column's stored type, every
+    /// input column's name, and -0.0 read as 0.0 when values are kept as stored.
+    #[test]
+    fn column_types_names_and_negative_zero() {
+        use arrow_array::{Float32Array, Float64Array, Int32Array};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("unique_id", DataType::Int64, false),
+            Field::new("d", DataType::Float64, true),
+            Field::new("f", DataType::Float32, true),
+            Field::new("i", DataType::Int32, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("tf_s", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Float64Array::from(vec![Some(0.0), Some(-0.0), Some(1.5), None])),
+                Arc::new(Float32Array::from(vec![Some(-0.0), Some(0.0), Some(0.1), None])),
+                Arc::new(Int32Array::from(vec![Some(0), Some(-3), Some(7), None])),
+                Arc::new(StringArray::from(vec![Some("-0.0"), Some("0.0"), Some(""), None])),
+                Arc::new(Float64Array::from(vec![0.5; 4])),
+            ],
+        )
+        .unwrap();
+        let path = std::env::temp_dir().join(format!("ferrolink_types_test_{}.parquet", std::process::id()));
+        let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let columns: Vec<String> = ["d", "f", "i", "s"].iter().map(|c| c.to_string()).collect();
+        let values = |ds: &Dataset, col: usize| -> Vec<Option<String>> {
+            (0..4).map(|r| ds.rows[r * 4 + col]).map(|id| (id != NULL).then(|| ds.columns[col].values.get(id).to_string())).collect()
+        };
+        let some = |v: &str| Some(v.to_string());
+
+        let raw = load(&[path_str.clone()], &[path_str.clone()], "unique_id", &columns, false, true).unwrap();
+        let stored: Vec<Stored> = raw.columns.iter().map(|c| c.stored).collect();
+        assert_eq!(stored, [Stored::Double, Stored::Other, Stored::Integer, Stored::Text]);
+        assert_eq!(raw.columns[1].stored_as, "Float32");
+        assert_eq!(raw.input_columns, ["unique_id", "d", "f", "i", "s", "tf_s"]);
+        // -0.0 and 0.0 are one value in the numeric columns, and stay two in the text column.
+        assert_eq!(values(&raw, 0), [some("0.0"), some("0.0"), some("1.5"), None]);
+        assert_eq!(values(&raw, 1), [some("0.0"), some("0.0"), some("0.1"), None]);
+        assert_eq!(raw.columns[0].counts[0], 2);
+        assert_eq!(values(&raw, 2), [some("0"), some("-3"), some("7"), None]);
+        assert_eq!(values(&raw, 3), [some("-0.0"), some("0.0"), some(""), None]);
+
+        // Without `raw` nothing changes: the text of each number as before.
+        let native = load(&[path_str.clone()], &[path_str], "unique_id", &columns, false, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(values(&native, 0), [some("0.0"), some("-0.0"), some("1.5"), None]);
+
+        let csv = std::env::temp_dir().join(format!("ferrolink_types_test_{}.csv", std::process::id()));
+        std::fs::write(&csv, "unique_id,d,f,i,s,tf_s\n1,0.5,1,2,x,0.1\n").unwrap();
+        let csv_str = csv.to_string_lossy().into_owned();
+        let ds = load(&[csv_str.clone()], &[csv_str], "unique_id", &columns, false, true).unwrap();
+        std::fs::remove_file(&csv).unwrap();
+        assert!(ds.columns.iter().all(|c| c.stored == Stored::Csv));
+        assert!(ds.input_columns.iter().any(|c| c == "tf_s"));
     }
 }
