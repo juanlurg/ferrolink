@@ -60,11 +60,10 @@ unsafe fn sample_pairs_popcnt(ds: &Dataset, cmp: &Comparer, settings: &Settings,
 
 /// Adds the patterns of one chunk of random record pairs to `h`.
 ///
-/// Random records are scattered all over memory, so fetching them is what
-/// costs here. The pairs are therefore drawn a few hundred at a time and
-/// their records copied side by side first: those copies do not depend on
-/// each other, which lets the CPU overlap the cache misses instead of taking
-/// them one pair at a time.
+/// The pairs are drawn a few hundred at a time and their records copied side
+/// by side first. Random records are scattered all over memory; copies that
+/// do not depend on each other let the CPU overlap the cache misses, and the
+/// comparing can then sweep one comparison at a time over contiguous arrays.
 #[inline(always)]
 fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
     const BATCH: u64 = 256;
@@ -73,6 +72,7 @@ fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: Patter
     let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
     let mut records: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
     let mut local = Gathered::default();
+    let mut patterns: Vec<u64> = Vec::with_capacity(BATCH as usize);
     let mut left = pairs;
     while left > 0 {
         let take = left.min(BATCH);
@@ -87,9 +87,12 @@ fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: Patter
             }
         }
         cmp.gather(&records, &mut local);
-        for t in 0..records.len() / 2 {
-            h.add(cmp.pattern_local(&local, 2 * t, 2 * t + 1), 1);
+        patterns.clear();
+        patterns.resize(records.len() / 2, 0);
+        for k in 0..cmp.len() {
+            cmp.add_levels_pairs(k, &local, &mut patterns);
         }
+        h.add_all(&patterns, None);
     }
     h
 }

@@ -246,20 +246,19 @@ impl Gather for Comparer<'_> {
             v.clear();
             v.reserve(records.len());
         }
-        // Two passes, each a run of loads that do not depend on one another,
-        // so that cache misses on scattered records overlap.
-        for &r in records {
-            let row = self.ds.row(r);
-            for (values, c) in local.values.iter_mut().zip(&self.comps) {
-                values.push(row[c.col]);
-            }
+        // One tight pass per array, each a run of loads that do not depend on
+        // one another, so that cache misses on scattered records overlap.
+        let stride = self.ds.columns.len();
+        let rows = &self.ds.rows[..];
+        for (values, c) in local.values.iter_mut().zip(&self.comps) {
+            let col = c.col;
+            values.extend(records.iter().map(|&r| rows[r as usize * stride + col]));
         }
         for (k, c) in self.comps.iter().enumerate() {
             if let Some(slot) = self.signature_slot[k] {
-                let signatures = &mut local.signatures[slot];
-                signatures.extend(
-                    local.values[k].iter().map(|&id| if id == NULL { Signature::NONE } else { c.signatures[id as usize] }),
-                );
+                let table = &c.signatures[..];
+                local.signatures[slot]
+                    .extend(local.values[k].iter().map(|&id| if id == NULL { Signature::NONE } else { table[id as usize] }));
             }
         }
     }
@@ -447,6 +446,56 @@ impl<'a> Comparer<'a> {
                 b,
                 || match signatures {
                     Some(s) => Bounds::new(&s[0], &s[t + 1]),
+                    None => Bounds::NONE,
+                },
+                |_| false,
+            );
+            *p += level.unwrap_or(n as u8) as u64 * mult;
+        }
+    }
+
+    /// Adds `level * weight of comparison k in the pattern` to `patterns[t]`
+    /// for gathered records `2 * t` and `2 * t + 1`: a block gathered as a
+    /// list of unrelated pairs rather than as records to pair up.
+    #[inline(always)]
+    pub fn add_levels_pairs(&self, k: usize, local: &Gathered, patterns: &mut [u64]) {
+        let c = &self.comps[k];
+        let mult = self.mults[k];
+        let n = c.levels.len() as u64;
+        let (on_null, on_else) = ((n + 1) * mult, n * mult);
+        let values = local.values[k].chunks_exact(2);
+        if c.exact_only {
+            for (p, pair) in patterns.iter_mut().zip(values) {
+                let (a, b) = (pair[0], pair[1]);
+                *p += if a == NULL || b == NULL {
+                    on_null
+                } else if a == b {
+                    0
+                } else {
+                    on_else
+                };
+            }
+            return;
+        }
+        let signatures = self.signature_slot[k].map(|slot| &local.signatures[slot][..]);
+        for (t, (p, pair)) in patterns.iter_mut().zip(values).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if a == NULL || b == NULL {
+                *p += on_null;
+                continue;
+            }
+            if a == b {
+                continue;
+            }
+            let level = self.level_of_distinct(
+                c,
+                a,
+                b,
+                || match signatures {
+                    Some(s) => {
+                        let s = &s[2 * t..2 * t + 2];
+                        Bounds::new(&s[0], &s[1])
+                    }
                     None => Bounds::NONE,
                 },
                 |_| false,
@@ -688,7 +737,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Like `pattern`, for records `i` and `j` of a gathered block.
-    #[inline(always)]
+    #[cfg(test)]
     pub fn pattern_local(&self, local: &Gathered, i: usize, j: usize) -> u64 {
         let mut pattern = 0u64;
         for k in 0..self.comps.len() {
@@ -861,6 +910,16 @@ mod tests {
                     assert_eq!(row[t], expected);
                     assert!(skip[t] != 0 || row_skipping[t] == expected);
                 }
+            }
+            // And so must the list-of-pairs path.
+            let listed: Vec<u32> = (0..2000).map(|_| next(ds.n as u64) as u32).collect();
+            fast.gather(&listed, &mut local);
+            let mut patterns = vec![0u64; listed.len() / 2];
+            for k in 0..fast.len() {
+                fast.add_levels_pairs(k, &local, &mut patterns);
+            }
+            for (pair, &pattern) in listed.chunks_exact(2).zip(&patterns) {
+                assert_eq!(pattern, fast.pattern(pair[0], pair[1]));
             }
             assert!(filtered_out > 0);
         }
