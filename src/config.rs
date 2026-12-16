@@ -343,7 +343,8 @@ impl Model {
             return imported.model.ok_or_else(|| {
                 anyhow::anyhow!(
                     "{path}: the Splink model is not fully trained (m/u probabilities or the prior are missing: {}); \
-                     convert it with `ferrolink import-splink --missing unobserved|defaults` to choose how to fill them",
+                     convert it with `ferrolink import-splink --missing defaults`, which fills them the way Splink does \
+                     when it predicts from this JSON (see `ferrolink import-splink --help` for the alternative)",
                     imported.notes.join("; ")
                 )
             });

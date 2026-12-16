@@ -442,11 +442,11 @@ fn f64_field(obj: &Map<String, Value>, key: &str) -> Option<f64> {
 pub enum Missing {
     /// Refuse: the model is not fully trained.
     Error,
-    /// 1e-6, what the Splink session that trained the model predicts with
-    /// ("level not observed in training dataset").
+    /// 1e-6, what only the Splink session that trained the model predicts
+    /// with ("level not observed in training dataset"), before saving it.
     Unobserved,
-    /// Splink's untrained defaults, what a Linker built from the saved JSON
-    /// predicts with.
+    /// Splink's built-in defaults by level position, what a Linker built from
+    /// the saved JSON predicts with: this reproduces a saved model's output.
     Defaults,
 }
 

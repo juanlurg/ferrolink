@@ -131,10 +131,14 @@ enum Command {
         /// Write settings only, dropping any m/u probabilities.
         #[arg(long)]
         settings_only: bool,
-        /// How to fill m/u probabilities the JSON lacks (levels Splink never
-        /// observed in training): `unobserved` = 1e-6 as in the Splink session
-        /// that trained the model, `defaults` = Splink's untrained defaults as
-        /// in a Linker rebuilt from the JSON.
+        /// How to fill m/u probabilities the JSON lacks (Splink leaves a level
+        /// out when training never observed it). `defaults`: Splink's built-in
+        /// default m/u for the level's position, which is what Splink itself
+        /// scores with when it predicts from this JSON; choose this to
+        /// reproduce Splink's output for a saved model. `unobserved`: 1e-6
+        /// for both, the placeholder Splink uses only inside the session
+        /// that trained the model, before it is saved; scores then differ
+        /// from what the saved model gives in Splink. `error`: refuse.
         #[arg(long, value_enum, default_value = "error")]
         missing: splink::Missing,
     },
@@ -295,9 +299,11 @@ fn main() -> Result<()> {
                     summary.set("wrote", "settings");
                 }
                 (None, false) => bail!(
-                    "{model} has no complete set of m/u probabilities and prior. Pass --missing unobserved (1e-6, as the \
-                     Splink session that trained it scored) or --missing defaults (as Splink scores after reloading the \
-                     JSON), or --settings-only to convert just the settings and train with ferrolink"
+                    "{model} has no complete set of m/u probabilities and prior. Pass --missing defaults to fill them with \
+                     Splink's built-in defaults by level position (what Splink scores with when it predicts from this \
+                     JSON, so this reproduces Splink's output for a saved model); --missing unobserved to use 1e-6 (only \
+                     what the Splink session that trained the model used before saving it); or --settings-only to \
+                     convert just the settings and train with ferrolink"
                 ),
             }
         }
