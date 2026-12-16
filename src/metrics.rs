@@ -89,7 +89,10 @@ fn winkler<T: Copy + PartialEq>(j: f64, a: &[T], b: &[T]) -> f64 {
         return j;
     }
     let prefix = a.iter().zip(b).take(4).take_while(|(x, y)| x == y).count();
-    j + prefix as f64 * 0.1 * (1.0 - j)
+    // Fused, as DuckDB's jaro_winkler_similarity evaluates it: with a separate
+    // multiply and add the last bit can differ, which flips `>= 0.92` for
+    // scores that are exactly on a threshold.
+    (prefix as f64 * 0.1).mul_add(1.0 - j, j)
 }
 
 thread_local! {
