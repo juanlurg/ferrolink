@@ -140,8 +140,12 @@ fn level_shares(hist: &Hist, cmp: &Comparer) -> Vec<Vec<f64>> {
     tallies
 }
 
-/// Counts the comparison pattern of every pair of a scan.
-struct CountPatterns<'a>(&'a Comparer<'a>);
+/// Counts the comparison pattern of every pair of a scan. Comparisons that
+/// are not `active` are not evaluated and count as their first level.
+struct CountPatterns<'a> {
+    cmp: &'a Comparer<'a>,
+    active: &'a [bool],
+}
 
 /// A batch's pattern counts plus a buffer for the patterns of one row.
 struct RowCounts {
@@ -153,7 +157,7 @@ impl PairVisitor<Gathered> for CountPatterns<'_> {
     type State = RowCounts;
 
     fn init(&self) -> RowCounts {
-        RowCounts { counts: PatternCounts::new(self.0.n_patterns), row: Vec::new() }
+        RowCounts { counts: PatternCounts::new(self.cmp.n_patterns), row: Vec::new() }
     }
 
     #[inline(always)]
@@ -161,8 +165,10 @@ impl PairVisitor<Gathered> for CountPatterns<'_> {
         // One sweep over the row per comparison builds up the patterns.
         state.row.clear();
         state.row.resize(records.len() - i - 1, 0);
-        for k in 0..self.0.len() {
-            self.0.add_levels_row(k, local, i, skip, &mut state.row);
+        for k in 0..self.cmp.len() {
+            if self.active[k] {
+                self.cmp.add_levels_row(k, local, i, skip, &mut state.row);
+            }
         }
         state.counts.add_all(&state.row, skip);
     }
@@ -299,7 +305,9 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             sample: (rate < 1.0).then_some((rate, cfg.seed)),
         };
         let counts = crate::timed("train_em_scan", || {
-            scan.fold_with(&cmp, &CountPatterns(&cmp), |mut x, y| {
+            // A session ignores the comparisons on the columns it blocks on,
+            // so their levels are not worked out at all.
+            scan.fold_with(&cmp, &CountPatterns { cmp: &cmp, active: &active }, |mut x, y| {
                 x.counts.merge(y.counts);
                 x
             })
