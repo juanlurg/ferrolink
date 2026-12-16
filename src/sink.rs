@@ -19,16 +19,21 @@ use rayon::prelude::*;
 
 /// Rows per Parquet row group.
 pub const ROW_GROUP_ROWS: usize = 1 << 20;
+/// Streamed rows are handed to the column encoders this many at a time.
+const ENCODE_ROWS: usize = 1 << 16;
 
 pub struct ParquetSink {
     writer: SerializedFileWriter<File>,
     factory: ArrowRowGroupWriterFactory,
     schema: Arc<Schema>,
-    /// Threads that encode the columns of a streamed row group. They are
-    /// separate from the global pool because its workers may be the very
-    /// threads waiting for this sink to take more rows.
+    /// Threads that encode the columns of streamed rows. They are separate
+    /// from the global pool because its workers may be the very threads
+    /// waiting for this sink to take more rows.
     column_pool: rayon::ThreadPool,
-    /// Batches waiting for enough rows to fill a row group.
+    /// Column encoders of the row group being streamed, and its rows so far.
+    open: Option<Vec<ArrowColumnWriter>>,
+    open_rows: usize,
+    /// Streamed batches not yet handed to the encoders.
     pending: Vec<RecordBatch>,
     pending_rows: usize,
     groups_written: usize,
@@ -40,30 +45,30 @@ pub enum Sink {
     Csv(csv::Writer<File>, bool),
 }
 
-impl ParquetSink {
-    /// Encodes the columns of one row group (given as consecutive batches),
-    /// one after the other on the calling thread.
-    fn encode(&self, index: usize, batches: &[RecordBatch]) -> Result<Vec<ArrowColumnChunk>> {
-        let writers = self.factory.create_column_writers(index)?;
-        writers.into_iter().enumerate().map(|(c, writer)| self.encode_column(c, writer, batches)).collect()
-    }
-
-    /// Like `encode`, with the columns spread over the sink's own threads.
-    fn encode_in_parallel(&self, index: usize, batches: &[RecordBatch]) -> Result<Vec<ArrowColumnChunk>> {
-        let writers = self.factory.create_column_writers(index)?;
-        self.column_pool.install(|| {
-            writers.into_par_iter().enumerate().map(|(c, writer)| self.encode_column(c, writer, batches)).collect()
-        })
-    }
-
-    fn encode_column(&self, c: usize, mut writer: ArrowColumnWriter, batches: &[RecordBatch]) -> Result<ArrowColumnChunk> {
-        for batch in batches {
-            for leaf in compute_leaves(self.schema.field(c), batch.column(c))? {
-                writer.write(&leaf)?;
-            }
+fn encode_column(schema: &Schema, c: usize, writer: &mut ArrowColumnWriter, batches: &[RecordBatch]) -> Result<()> {
+    for batch in batches {
+        for leaf in compute_leaves(schema.field(c), batch.column(c))? {
+            writer.write(&leaf)?;
         }
-        Ok(writer.close()?)
     }
+    Ok(())
+}
+
+/// Encodes one whole row group on the calling thread.
+fn encode_group(
+    factory: &ArrowRowGroupWriterFactory,
+    schema: &Schema,
+    index: usize,
+    batch: &RecordBatch,
+) -> Result<Vec<ArrowColumnChunk>> {
+    let mut writers = factory.create_column_writers(index)?;
+    for (c, writer) in writers.iter_mut().enumerate() {
+        encode_column(schema, c, writer, std::slice::from_ref(batch))?;
+    }
+    writers.into_iter().map(|w| Ok(w.close()?)).collect()
+}
+
+impl ParquetSink {
 
     fn append(&mut self, chunks: Vec<ArrowColumnChunk>) -> Result<()> {
         let mut group = self.writer.next_row_group()?;
@@ -75,28 +80,48 @@ impl ParquetSink {
         Ok(())
     }
 
-    /// Writes the first `rows` pending rows as one row group.
-    fn flush(&mut self, rows: usize) -> Result<()> {
-        let mut group = Vec::new();
-        let mut taken = 0;
-        let mut rest = Vec::new();
-        for batch in self.pending.drain(..) {
-            let n = batch.num_rows().min(rows - taken);
-            if n == batch.num_rows() {
-                group.push(batch);
-            } else {
-                if n > 0 {
-                    group.push(batch.slice(0, n));
+    /// Hands the pending streamed rows to the column encoders (one thread per
+    /// column), closing row groups as they fill up.
+    fn encode_pending(&mut self) -> Result<()> {
+        let mut pending = std::mem::take(&mut self.pending).into_iter();
+        let mut carry: Option<RecordBatch> = None;
+        while self.pending_rows > 0 {
+            let room = ROW_GROUP_ROWS - self.open_rows;
+            let mut part = Vec::new();
+            let mut taken = 0;
+            while taken < room {
+                let Some(batch) = carry.take().or_else(|| pending.next()) else { break };
+                let n = batch.num_rows().min(room - taken);
+                if n < batch.num_rows() {
+                    carry = Some(batch.slice(n, batch.num_rows() - n));
+                    part.push(batch.slice(0, n));
+                } else {
+                    part.push(batch);
                 }
-                rest.push(batch.slice(n, batch.num_rows() - n));
+                taken += n;
             }
-            taken += n;
+            if self.open.is_none() {
+                self.open = Some(self.factory.create_column_writers(self.groups_written)?);
+            }
+            let (schema, writers) = (&self.schema, self.open.as_mut().unwrap());
+            self.column_pool.install(|| {
+                writers.par_iter_mut().enumerate().try_for_each(|(c, writer)| encode_column(schema, c, writer, &part))
+            })?;
+            self.open_rows += taken;
+            self.pending_rows -= taken;
+            if self.open_rows == ROW_GROUP_ROWS {
+                self.close_group()?;
+            }
         }
-        self.pending = rest;
-        self.pending_rows -= taken;
-        if taken > 0 {
-            let chunks = self.encode_in_parallel(self.groups_written, &group)?;
+        Ok(())
+    }
+
+    /// Finishes the row group being streamed, if any.
+    fn close_group(&mut self) -> Result<()> {
+        if let Some(writers) = self.open.take() {
+            let chunks = writers.into_iter().map(|w| Ok(w.close()?)).collect::<Result<Vec<_>>>()?;
             self.append(chunks)?;
+            self.open_rows = 0;
         }
         Ok(())
     }
@@ -125,18 +150,14 @@ impl Sink {
             Ok(Sink::Csv(csv::Writer::from_writer(file), false))
         } else {
             let mut props = WriterProperties::builder().set_compression(Compression::SNAPPY);
-            // Ids and scores are (nearly) all distinct: building a dictionary
-            // for them is wasted work. Integers pack well as deltas instead.
+            // Record ids are (nearly) all distinct within a row group, so a
+            // dictionary for them is wasted work; they pack well as deltas.
             for field in schema.fields() {
-                let path = ColumnPath::from(field.name().as_str());
-                match field.data_type() {
-                    DataType::Int64 => {
-                        props = props
-                            .set_column_dictionary_enabled(path.clone(), false)
-                            .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
-                    }
-                    DataType::Float64 => props = props.set_column_dictionary_enabled(path, false),
-                    _ => {}
+                if field.data_type() == &DataType::Int64 {
+                    let path = ColumnPath::from(field.name().as_str());
+                    props = props
+                        .set_column_dictionary_enabled(path.clone(), false)
+                        .set_column_encoding(path, Encoding::DELTA_BINARY_PACKED);
                 }
             }
             let writer = ArrowWriter::try_new(file, schema.clone(), Some(props.build()))?;
@@ -148,6 +169,8 @@ impl Sink {
                 factory,
                 column_pool,
                 schema,
+                open: None,
+                open_rows: 0,
                 pending: Vec::new(),
                 pending_rows: 0,
                 groups_written: 0,
@@ -160,8 +183,8 @@ impl Sink {
             Sink::Parquet(p) => {
                 p.pending_rows += batch.num_rows();
                 p.pending.push(batch.clone());
-                while p.pending_rows >= ROW_GROUP_ROWS {
-                    p.flush(ROW_GROUP_ROWS)?;
+                if p.pending_rows >= ENCODE_ROWS {
+                    p.encode_pending()?;
                 }
             }
             Sink::Csv(w, wrote_header) => write_csv(w, wrote_header, batch)?,
@@ -175,14 +198,14 @@ impl Sink {
     pub fn write_groups(&mut self, groups: usize, make: impl Fn(usize) -> Result<RecordBatch> + Sync) -> Result<()> {
         match self {
             Sink::Parquet(p) => {
-                let pending = p.pending_rows;
-                p.flush(pending)?;
+                p.encode_pending()?;
+                p.close_group()?;
                 let all: Vec<usize> = (0..groups).collect();
                 for wave in all.chunks(rayon::current_num_threads().max(1)) {
-                    let first = p.groups_written;
+                    let (first, factory, schema) = (p.groups_written, &p.factory, &*p.schema);
                     let encoded: Vec<Vec<ArrowColumnChunk>> = wave
                         .par_iter()
-                        .map(|&g| p.encode(first + g - wave[0], &[make(g)?]))
+                        .map(|&g| encode_group(factory, schema, first + g - wave[0], &make(g)?))
                         .collect::<Result<_>>()?;
                     for chunks in encoded {
                         p.append(chunks)?;
@@ -201,8 +224,8 @@ impl Sink {
     pub fn finish(self) -> Result<()> {
         match self {
             Sink::Parquet(mut p) => {
-                let pending = p.pending_rows;
-                p.flush(pending)?;
+                p.encode_pending()?;
+                p.close_group()?;
                 p.writer.close()?;
             }
             Sink::Csv(mut w, _) => w.flush()?,
