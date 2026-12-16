@@ -25,7 +25,7 @@ pub struct PredictOptions {
     pub clusters: Option<String>,
     /// Pairs at or above this probability are merged into a cluster.
     pub cluster_threshold: f64,
-    /// Also write each comparison's level (`gamma_<column>`, Splink numbering).
+    /// Also write each comparison's level (`gamma_<name>`, Splink numbering).
     pub gammas: bool,
 }
 
@@ -460,8 +460,9 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     fields.push(Field::new("match_weight", DataType::Float64, false));
     fields.push(Field::new("match_probability", DataType::Float64, false));
     if opts.gammas {
-        for c in &settings.comparisons {
-            fields.push(Field::new(format!("gamma_{}", c.column), DataType::Int8, false));
+        // Two comparisons of one column must not share a column name.
+        for name in settings.output_names() {
+            fields.push(Field::new(format!("gamma_{name}"), DataType::Int8, false));
         }
     }
     let schema = Arc::new(Schema::new(fields));

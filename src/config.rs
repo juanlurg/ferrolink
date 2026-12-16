@@ -112,6 +112,10 @@ impl Level {
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
     pub column: String,
+    /// Name of this comparison in the output (`gamma_<name>`); the column
+    /// name when absent. Needed to tell two comparisons of one column apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_column_name: Option<String>,
     pub levels: Vec<Level>,
     /// Make exact matches on rare values count for more than exact matches on
     /// common ones (requires `exact` as the first level).
@@ -247,6 +251,9 @@ impl Settings {
             if c.levels.is_empty() {
                 bail!("comparison on {:?} has no levels", c.column);
             }
+            if c.output_column_name.as_ref().is_some_and(|n| n.is_empty()) {
+                bail!("comparison on {:?}: output_column_name is empty", c.column);
+            }
             if c.levels.len() > 250 {
                 bail!("comparison on {:?} has too many levels", c.column);
             }
@@ -277,6 +284,24 @@ impl Settings {
             }
         }
         Ok(())
+    }
+
+    /// Name of each comparison in the output, all different: its
+    /// `output_column_name`, or else its column; a name that is already taken
+    /// gets `_2`, `_3`, ... appended.
+    pub fn output_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for c in &self.comparisons {
+            let base = c.output_column_name.as_deref().unwrap_or(&c.column);
+            let mut name = base.to_string();
+            let mut n = 2;
+            while names.contains(&name) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
+            names.push(name);
+        }
+        names
     }
 
     /// Every input column the settings refer to, deduplicated, comparison

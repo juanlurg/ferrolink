@@ -612,6 +612,8 @@ fn import_comparison(
     }
     let column = column?;
     let comparison = Comparison {
+        // Splink names its gamma column after output_column_name.
+        output_column_name: c.get("output_column_name").and_then(Value::as_str).filter(|n| !n.is_empty() && *n != column).map(str::to_string),
         column: column.clone(),
         levels: out_levels,
         term_frequency: tf.is_some(),
@@ -898,6 +900,22 @@ fn rule_sql(rule: &BlockingRule) -> Result<String> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { parts.iter().map(|p| format!("({p})")).collect::<Vec<_>>().join(" AND ") })
 }
 
+/// What the exported JSON cannot say about how `model` reads its data, so
+/// that Splink would score the same input differently.
+pub fn export_warnings(model: &Model) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !model.settings.raw_values {
+        warnings.push(
+            "this model reads values the native way (`raw_values` is off): surrounding whitespace is trimmed and an empty \
+             or blank string counts as missing. Splink compares values exactly as stored and its settings cannot express \
+             that, so it will score records with padded or empty values differently. Trim the columns and turn empty \
+             strings into NULL in the data you give Splink (or train with `raw_values: true`)"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 /// ferrolink model -> Splink settings JSON (DuckDB dialect) that
 /// `Linker(df, settings)` loads.
 pub fn export(model: &Model) -> Result<Value> {
@@ -909,7 +927,8 @@ pub fn export(model: &Model) -> Result<Value> {
         bail!("cannot export: `max_block_size` has no Splink counterpart");
     }
     let mut comparisons = Vec::new();
-    for (c, p) in s.comparisons.iter().zip(&model.comparisons) {
+    let names = s.output_names();
+    for ((c, p), name) in s.comparisons.iter().zip(&model.comparisons).zip(&names) {
         let col = &c.column;
         let (l, r) = (format!("\"{col}_l\""), format!("\"{col}_r\""));
         let date = |side: &str| format!("try_strptime({side}, '{DATE_FORMAT}')");
@@ -978,7 +997,7 @@ pub fn export(model: &Model) -> Result<Value> {
             "u_probability": last.u,
         }));
         comparisons.push(json!({
-            "output_column_name": col,
+            "output_column_name": name,
             "comparison_levels": levels,
             "comparison_description": "ferrolink",
         }));
@@ -1121,5 +1140,57 @@ mod tests {
         }
         let rules: Vec<String> = back.settings.blocking_rules.iter().map(crate::config::describe_rule).collect();
         assert_eq!(rules, ["a + substr(b,0,3)", "substr(b,2,2)"]);
+
+        // A native model trims values and reads '' as missing, which the
+        // Splink JSON cannot say: exporting warns. A raw model exports cleanly.
+        let warnings = export_warnings(&model);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("raw_values") && warnings[0].contains("empty"), "{}", warnings[0]);
+        let mut raw = model.clone();
+        raw.settings.raw_values = true;
+        assert!(export_warnings(&raw).is_empty());
+    }
+
+    /// Two comparisons of one column keep distinct output names through an
+    /// import, an export and the gamma columns.
+    #[test]
+    fn comparisons_of_one_column_keep_distinct_names() {
+        let level = |sql: &str| json!({"sql_condition": sql, "label_for_charts": sql, "m_probability": 0.5, "u_probability": 0.5});
+        let null_level = json!({"sql_condition": "\"first_name_l\" IS NULL OR \"first_name_r\" IS NULL", "label_for_charts": "null", "is_null_level": true});
+        let splink = json!({
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.001,
+            "sql_dialect": "duckdb",
+            "unique_id_column_name": "unique_id",
+            "blocking_rules_to_generate_predictions": [{"blocking_rule": "l.\"surname\" = r.\"surname\"", "sql_dialect": "duckdb"}],
+            "comparisons": [
+                {"output_column_name": "fn_exact", "comparison_levels": [null_level.clone(), level("\"first_name_l\" = \"first_name_r\""), level("ELSE")]},
+                {"output_column_name": "fn_lev", "comparison_levels": [null_level.clone(), level("levenshtein(\"first_name_l\", \"first_name_r\") <= 2"), level("ELSE")]},
+                {"output_column_name": "first_name", "comparison_levels": [null_level, level("\"first_name_l\" = \"first_name_r\""), level("ELSE")]},
+            ],
+        });
+        let model = import(&splink, Missing::Error).unwrap().model.unwrap();
+        let columns: Vec<&str> = model.settings.comparisons.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(columns, ["first_name"; 3]);
+        assert_eq!(model.settings.output_names(), ["fn_exact", "fn_lev", "first_name"]);
+        // The name equal to the column is not stored.
+        assert_eq!(model.settings.comparisons[2].output_column_name, None);
+        let exported = export(&model).unwrap();
+        let names: Vec<&str> = exported["comparisons"].as_array().unwrap().iter().map(|c| c["output_column_name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["fn_exact", "fn_lev", "first_name"]);
+
+        // Native settings without names: later comparisons of a column get a suffix.
+        let native: Settings = serde_json::from_value(json!({
+            "blocking_rules": [["a"]],
+            "comparisons": [
+                {"column": "a", "levels": ["exact"]},
+                {"column": "a", "levels": [{"levenshtein": 1}]},
+                {"column": "b", "output_column_name": "a_2", "levels": ["exact"]},
+                {"column": "a", "levels": [{"jaro": 0.9}]},
+            ],
+        }))
+        .unwrap();
+        native.validate().unwrap();
+        assert_eq!(native.output_names(), ["a", "a_2", "a_2_2", "a_3"]);
     }
 }

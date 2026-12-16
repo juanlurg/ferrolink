@@ -78,7 +78,9 @@ struct OutputArgs {
     /// Merge records into a cluster when a pair reaches this probability.
     #[arg(long, default_value_t = 0.9)]
     cluster_threshold: f64,
-    /// Add gamma_<column> comparison levels to the pairs output.
+    /// Add gamma_<name> comparison levels to the pairs output; <name> is the
+    /// comparison's output_column_name, or else its column (with _2, _3, ...
+    /// appended when several comparisons would share a name).
     #[arg(long)]
     gammas: bool,
 }
@@ -338,6 +340,9 @@ fn main() -> Result<()> {
             summary.time("generate", || generate::generate(*rows, *seed, &local))?;
             summary.set("records", *rows);
         }
+            for warning in splink::export_warnings(&model) {
+                log!("warning: {warning}");
+            }
     }
     summary.time("upload", || staging.finish())?;
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);
