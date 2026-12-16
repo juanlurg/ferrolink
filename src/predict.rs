@@ -659,16 +659,30 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 if rows.is_empty() {
                     continue;
                 }
-                if left_record != LeftRecord::FirstInInput {
-                    // Every comparison is symmetric, so only the two ids trade places.
-                    for r in &mut rows {
-                        if left_record.swaps(ds, r.0, r.1) {
-                            std::mem::swap(&mut r.0, &mut r.1);
+                // Every comparison is symmetric, so orienting a pair only
+                // makes its two ids (and sources) trade places.
+                let mut columns: Vec<ArrayRef> = match (left_record, &ds.ids) {
+                    // The common Splink case in one pass over the ids: the smaller on the left.
+                    (LeftRecord::SmallerId, Ids::Int(v)) => {
+                        let (mut left, mut right) = (Vec::with_capacity(rows.len()), Vec::with_capacity(rows.len()));
+                        for r in &rows {
+                            let (a, b) = (v[r.0 as usize], v[r.1 as usize]);
+                            left.push(a.min(b));
+                            right.push(a.max(b));
                         }
+                        vec![Arc::new(Int64Array::from(left)), Arc::new(Int64Array::from(right))]
                     }
-                }
-                let mut columns: Vec<ArrayRef> =
-                    vec![id_array(&ds.ids, rows.iter().map(|r| r.0)), id_array(&ds.ids, rows.iter().map(|r| r.1))];
+                    _ => {
+                        if left_record != LeftRecord::FirstInInput {
+                            for r in &mut rows {
+                                if left_record.swaps(ds, r.0, r.1) {
+                                    std::mem::swap(&mut r.0, &mut r.1);
+                                }
+                            }
+                        }
+                        vec![id_array(&ds.ids, rows.iter().map(|r| r.0)), id_array(&ds.ids, rows.iter().map(|r| r.1))]
+                    }
+                };
                 if with_sources {
                     for side in 0..2 {
                         columns.push(Arc::new(StringArray::from_iter_values(rows.iter().map(|r| {
