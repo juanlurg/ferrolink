@@ -21,6 +21,13 @@ fn run(cmd: &mut Command) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// Runs a command that must fail and returns what it printed on stderr.
+fn fails(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "command should have failed");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
 fn read_csv(path: &Path) -> Vec<HashMap<String, String>> {
     let mut reader = csv::Reader::from_path(path).unwrap();
     let headers = reader.headers().unwrap().clone();
@@ -131,6 +138,7 @@ fn link_only_compares_across_files() {
     std::fs::write(&settings, config.to_string()).unwrap();
 
     let pairs = dir.join("pairs.csv");
+    let clusters = dir.join("clusters.csv");
     run(bin()
         .args(["run", "--settings"])
         .arg(&settings)
@@ -139,9 +147,56 @@ fn link_only_compares_across_files() {
         .arg("--input")
         .arg(&right)
         .arg("--output")
-        .arg(&pairs));
+        .arg(&pairs)
+        .arg("--clusters")
+        .arg(&clusters));
     let scored = read_csv(&pairs);
     assert!(scored.iter().all(|r| r["source_dataset_l"] != r["source_dataset_r"]));
+    // Clusters say which source each record is from; the ids do not repeat
+    // across the two files here, so a cluster is still named by a plain id.
+    let clustered = read_csv(&clusters);
+    assert_eq!(clustered.len(), truth.len());
+    let sources: std::collections::HashSet<&str> = clustered.iter().map(|r| r["source_dataset"].as_str()).collect();
+    assert_eq!(sources.len(), 2);
+    assert!(clustered.iter().all(|r| r["cluster_id"].parse::<i64>().is_ok()));
+
+    // link_only with a single input can never compare anything: an error, not zero pairs.
+    let message = fails(bin().args(["run", "--settings"]).arg(&settings).arg("--input").arg(&left).arg("--output").arg(&pairs));
+    assert!(message.contains("link_only") && message.contains("--input"), "{message}");
+
+    // The same two files with ids renumbered from 0 in each: an id now names
+    // a record only together with its source, and so does a cluster id.
+    let (left2, right2) = (dir.join("left2.csv"), dir.join("right2.csv"));
+    for (from, to) in [(&left, &left2), (&right, &right2)] {
+        let mut w = csv::Writer::from_path(to).unwrap();
+        w.write_record(columns).unwrap();
+        for (i, r) in read_csv(from).iter().enumerate() {
+            w.write_record(columns.iter().map(|c| if *c == "unique_id" { i.to_string() } else { r[*c].clone() })).unwrap();
+        }
+    }
+    let summary = run(bin()
+        .args(["run", "--settings"])
+        .arg(&settings)
+        .arg("--input")
+        .arg(&left2)
+        .arg("--input")
+        .arg(&right2)
+        .arg("--clusters")
+        .arg(&clusters));
+    let clustered = read_csv(&clusters);
+    let records: std::collections::HashSet<(&str, &str)> =
+        clustered.iter().map(|r| (r["source_dataset"].as_str(), r["unique_id"].as_str())).collect();
+    assert_eq!(records.len(), clustered.len());
+    let cluster_ids: std::collections::HashSet<&str> = clustered.iter().map(|r| r["cluster_id"].as_str()).collect();
+    assert_eq!(cluster_ids.len() as u64, summary["clusters"].as_u64().unwrap());
+    // Every cluster is named "<source>-__-<id>" after a record that is in it.
+    for r in &clustered {
+        let (source, id) = r["cluster_id"].split_once("-__-").expect("qualified cluster id");
+        assert!(records.contains(&(source, id)));
+    }
+    let named_after_itself =
+        clustered.iter().filter(|r| r["cluster_id"] == format!("{}-__-{}", r["source_dataset"], r["unique_id"])).count();
+    assert_eq!(named_after_itself, cluster_ids.len());
     let correct = scored.iter().filter(|r| truth[r["unique_id_l"].as_str()] == truth[r["unique_id_r"].as_str()]).count() as f64;
     let (precision, recall) = (correct / scored.len() as f64, correct / true_pairs);
     assert!(precision > 0.97, "precision {precision}");
@@ -242,4 +297,127 @@ fn parquet_output_of_every_pair_matches_csv() {
     assert_eq!(clusters_parquet.len(), 150_000);
     assert_eq!(clusters_parquet, clusters_csv);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn sorted_lines(path: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = std::fs::read_to_string(path).unwrap().lines().map(String::from).collect();
+    lines.sort();
+    lines
+}
+
+/// Options and messages around the model: gamma names for two comparisons of
+/// one column, the portable scan path, size-aware clustering, and the Splink
+/// import / export wording.
+#[test]
+fn options_and_messages() {
+    let dir = workdir("options");
+    let data = dir.join("people.csv");
+    run(bin().args(["generate", "--rows", "20000", "--seed", "6", "--output"]).arg(&data));
+    let settings = dir.join("settings.json");
+    let mut config: serde_json::Value =
+        serde_norway::from_str(&std::fs::read_to_string("examples/people.yaml").unwrap()).unwrap();
+    config["comparisons"].as_array_mut().unwrap().push(serde_json::json!({"column": "first_name", "levels": [{"levenshtein": 1}]}));
+    std::fs::write(&settings, config.to_string()).unwrap();
+
+    let train_and_predict = |tag: &str, portable: bool| -> (PathBuf, PathBuf, PathBuf) {
+        let (pairs, clusters, model) =
+            (dir.join(format!("pairs_{tag}.csv")), dir.join(format!("clusters_{tag}.csv")), dir.join(format!("model_{tag}.json")));
+        let mut cmd = bin();
+        if portable {
+            cmd.env("FERROLINK_NO_POPCNT", "1");
+        }
+        run(cmd
+            .args(["run", "--gammas", "--settings"])
+            .arg(&settings)
+            .arg("--input")
+            .arg(&data)
+            .arg("--output")
+            .arg(&pairs)
+            .arg("--clusters")
+            .arg(&clusters)
+            .arg("--model")
+            .arg(&model));
+        (pairs, clusters, model)
+    };
+    let (pairs, clusters, model) = train_and_predict("default", false);
+
+    // Two comparisons of first_name: two differently named gamma columns.
+    let header = std::fs::read_to_string(&pairs).unwrap().lines().next().unwrap().to_string();
+    let names: Vec<&str> = header.split(',').collect();
+    assert!(names.contains(&"gamma_first_name") && names.contains(&"gamma_first_name_2"), "{header}");
+    let distinct: std::collections::HashSet<&str> = names.iter().copied().collect();
+    assert_eq!(distinct.len(), names.len(), "{header}");
+
+    // The scan and sampling loops for CPUs without a population-count
+    // instruction give the very same model, pairs, weights and clusters.
+    let (pairs_portable, clusters_portable, model_portable) = train_and_predict("portable", true);
+    assert_eq!(std::fs::read(&model).unwrap(), std::fs::read(&model_portable).unwrap());
+    assert_eq!(sorted_lines(&pairs), sorted_lines(&pairs_portable));
+    assert_eq!(std::fs::read(&clusters).unwrap(), std::fs::read(&clusters_portable).unwrap());
+
+    // Size-aware clustering: 0 is exactly the default; a penalty only splits clusters.
+    let cluster = |tag: &str, args: &[&str]| -> (serde_json::Value, PathBuf) {
+        let out = dir.join(format!("clusters_{tag}.csv"));
+        let summary = run(bin().args(["predict", "--model"]).arg(&model).arg("--input").arg(&data).arg("--clusters").arg(&out).args(args));
+        (summary, out)
+    };
+    let (_, plain) = cluster("plain", &[]);
+    assert_eq!(std::fs::read(&plain).unwrap(), std::fs::read(&clusters).unwrap());
+    let (summary, zero) = cluster("zero", &["--cluster-size-penalty", "0"]);
+    assert_eq!(std::fs::read(&zero).unwrap(), std::fs::read(&clusters).unwrap());
+    assert!(summary.get("cluster_links").is_none());
+    let (loose, _) = cluster("loose", &["--cluster-threshold", "0.5"]);
+    let (sized, sized_path) = cluster("sized", &["--cluster-threshold", "0.5", "--cluster-size-penalty", "1"]);
+    let (again, again_path) = cluster("again", &["--cluster-threshold", "0.5", "--cluster-size-penalty", "1", "--threads", "2"]);
+    assert!(sized["clusters"].as_u64().unwrap() >= loose["clusters"].as_u64().unwrap());
+    assert!(sized["cluster_links"].as_u64().unwrap() > 0);
+    assert_eq!(sized["cluster_links_refused"], again["cluster_links_refused"]);
+    assert_eq!(std::fs::read(&sized_path).unwrap(), std::fs::read(&again_path).unwrap());
+    for bad in ["-1", "NaN", "inf", "-inf"] {
+        let message = fails(bin()
+            .args(["predict", "--model"])
+            .arg(&model)
+            .arg("--input")
+            .arg(&data)
+            .arg("--clusters")
+            .arg(dir.join("bad.csv"))
+            .arg(format!("--cluster-size-penalty={bad}")));
+        assert!(message.contains("--cluster-size-penalty"), "{bad}: {message}");
+    }
+    let message = fails(bin()
+        .args(["predict", "--cluster-size-penalty", "1", "--model"])
+        .arg(&model)
+        .arg("--input")
+        .arg(&data)
+        .arg("--output")
+        .arg(dir.join("bad.csv")));
+    assert!(message.contains("--clusters"), "{message}");
+
+    // Exporting a native model works, with a warning about what Splink cannot be told.
+    let exported = dir.join("splink.json");
+    let out = bin().args(["export-splink", "--model"]).arg(&model).arg("--output").arg(&exported).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning") && stderr.contains("raw_values"), "{stderr}");
+    let splink: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&exported).unwrap()).unwrap();
+    let names: Vec<&str> = splink["comparisons"].as_array().unwrap().iter().map(|c| c["output_column_name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["first_name", "surname", "dob", "city", "email", "first_name_2"]);
+
+    // A Splink model with a level that has no m/u: the error and the help
+    // point at `--missing defaults`, which is what reproduces Splink.
+    let mut untrained = splink.clone();
+    untrained["comparisons"][0]["comparison_levels"][2].as_object_mut().unwrap().remove("m_probability");
+    let untrained_path = dir.join("untrained.json");
+    std::fs::write(&untrained_path, untrained.to_string()).unwrap();
+    let message =
+        fails(bin().args(["predict", "--model"]).arg(&untrained_path).arg("--input").arg(&data).arg("--output").arg(dir.join("bad.csv")));
+    assert!(message.contains("--missing defaults") && !message.contains("--missing unobserved"), "{message}");
+    let converted = dir.join("converted.json");
+    let message = fails(bin().args(["import-splink", "--model"]).arg(&untrained_path).arg("--output").arg(&converted));
+    let (defaults, unobserved) = (message.find("--missing defaults").unwrap(), message.find("--missing unobserved").unwrap());
+    assert!(defaults < unobserved && message.contains("reproduces Splink's output"), "{message}");
+    let help = String::from_utf8(bin().args(["import-splink", "--help"]).output().unwrap().stdout).unwrap();
+    assert!(help.contains("reproduce Splink's output"), "{help}");
+    run(bin().args(["import-splink", "--missing", "defaults", "--model"]).arg(&untrained_path).arg("--output").arg(&converted));
+    let _ = std::fs::remove_dir_all(&dir);
 }

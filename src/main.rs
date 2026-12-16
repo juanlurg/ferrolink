@@ -83,6 +83,14 @@ struct OutputArgs {
     /// appended when several comparisons would share a name).
     #[arg(long)]
     gammas: bool,
+    /// Size-aware cluster linking: pairs are applied strongest first, and a
+    /// pair joins two groups A and B only if its match weight is at least
+    /// the --cluster-threshold weight plus this many bits times
+    /// log2(|A| * |B|), so one borderline pair cannot chain two large groups
+    /// together. 0 is plain connected components; 1 with
+    /// --cluster-threshold 0.5 is a good starting point.
+    #[arg(long, value_name = "BITS", default_value_t = 0.0)]
+    cluster_size_penalty: f64,
 }
 
 #[derive(Subcommand)]
@@ -190,6 +198,14 @@ impl Summary {
 }
 
 fn load(settings: &Settings, input: &InputArgs, staging: &mut Staging, summary: &mut Summary) -> Result<Dataset> {
+    if settings.link_type == config::LinkType::LinkOnly && input.input.len() < 2 {
+        bail!(
+            "link_type is link_only, which only compares records from different --input sources, but {} was given: \
+             no pair would ever be compared. Pass each dataset as its own --input (a directory counts as one source), \
+             or use dedupe_only / link_and_dedupe",
+            if input.input.len() == 1 { "one --input" } else { "no --input" }
+        );
+    }
     let ds = summary.time("load", || {
         let local: Vec<String> = input.input.iter().map(|uri| staging.data(uri)).collect::<Result<_>>()?;
         data::load(&local, &input.input, &settings.unique_id, &settings.columns(), settings.lowercase, settings.raw_values)
@@ -221,12 +237,20 @@ fn predict(
     if output.output.is_none() && output.clusters.is_none() {
         bail!("nothing to write: give --output and/or --clusters");
     }
+    let penalty = output.cluster_size_penalty;
+    if !(penalty.is_finite() && penalty >= 0.0) {
+        bail!("--cluster-size-penalty must be a finite number of bits, 0 or more (got {penalty})");
+    }
+    if penalty > 0.0 && output.clusters.is_none() {
+        bail!("--cluster-size-penalty only affects clustering: give --clusters as well");
+    }
     let opts = PredictOptions {
         output: output.output.as_deref().map(|uri| staging.output(uri)).transpose()?,
         threshold: output.threshold,
         clusters: output.clusters.as_deref().map(|uri| staging.output(uri)).transpose()?,
         cluster_threshold: output.cluster_threshold,
         gammas: output.gammas,
+        size_penalty: penalty,
     };
     let stats = summary.time("predict", || predict::predict(ds, model, &opts, indexes))?;
     summary.set("pairs_compared", stats.pairs_compared);
@@ -244,6 +268,10 @@ fn predict(
         );
         summary.set("clusters", stats.clusters);
         summary.set("records_in_multi_record_clusters", stats.records_in_multi_record_clusters);
+        if let Some((links, refused)) = stats.cluster_links {
+            summary.set("cluster_links", links);
+            summary.set("cluster_links_refused", refused);
+        }
     }
     Ok(())
 }
@@ -312,6 +340,9 @@ fn main() -> Result<()> {
         Command::ExportSplink { model, output } => {
             let model = Model::from_path(&staging.file(model)?)?;
             let value = splink::export(&model)?;
+            for warning in splink::export_warnings(&model) {
+                log!("warning: {warning}");
+            }
             std::fs::write(staging.output(output)?, serde_json::to_string_pretty(&value)?)?;
             log!("Splink settings saved to {output}");
         }
@@ -340,9 +371,6 @@ fn main() -> Result<()> {
             summary.time("generate", || generate::generate(*rows, *seed, &local))?;
             summary.set("records", *rows);
         }
-            for warning in splink::export_warnings(&model) {
-                log!("warning: {warning}");
-            }
     }
     summary.time("upload", || staging.finish())?;
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);

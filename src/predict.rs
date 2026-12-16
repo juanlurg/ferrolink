@@ -27,6 +27,11 @@ pub struct PredictOptions {
     pub cluster_threshold: f64,
     /// Also write each comparison's level (`gamma_<name>`, Splink numbering).
     pub gammas: bool,
+    /// Size-aware linking: a pair merges two groups A and B only if its match
+    /// weight reaches the cluster threshold's weight plus this many bits
+    /// times log2(|A| * |B|) (the number of record pairs the merge asserts).
+    /// 0 is plain connected components.
+    pub size_penalty: f64,
 }
 
 #[derive(Default)]
@@ -35,6 +40,9 @@ pub struct PredictStats {
     pub pairs_kept: u64,
     pub clusters: u64,
     pub records_in_multi_record_clusters: u64,
+    /// Size-aware linking only: links at or above the cluster threshold, and
+    /// how many of them were too weak for the groups they would have joined.
+    pub cluster_links: Option<(u64, u64)>,
 }
 
 fn probability_to_weight(p: f64) -> f64 {
@@ -414,6 +422,56 @@ impl UnionFind {
     }
 }
 
+/// A scored pair at or above the cluster threshold.
+type Link = (u32, u32, f64);
+
+/// Size-aware linking: `links` are applied strongest first, and a link
+/// between two groups A and B is accepted only if its weight is at least
+/// `cluster_weight + penalty * log2(|A| * |B|)`, so the more record pairs a
+/// merge would assert, the stronger the link has to be and one borderline
+/// pair cannot chain two established groups together. Returns the groups and
+/// the number of links refused. With `penalty` 0 every link is accepted: the
+/// groups are the connected components.
+fn link_by_size(n: usize, links: &mut [Link], cluster_weight: f64, penalty: f64) -> (UnionFind, u64) {
+    // Ties in weight go by record pair, so the result does not depend on the
+    // order the worker threads delivered the links in.
+    links.par_sort_unstable_by(|x, y| y.2.total_cmp(&x.2).then((x.0, x.1).cmp(&(y.0, y.1))));
+    let mut uf = UnionFind { parent: (0..n as u32).collect() };
+    let mut size = vec![1u32; n];
+    let mut refused = 0u64;
+    for &(a, b, weight) in links.iter() {
+        let (ra, rb) = (uf.find(a), uf.find(b));
+        if ra == rb {
+            continue;
+        }
+        let asserted = size[ra as usize] as f64 * size[rb as usize] as f64;
+        if weight >= cluster_weight + penalty * asserted.log2() {
+            let (lo, hi) = (ra.min(rb), ra.max(rb));
+            uf.parent[hi as usize] = lo;
+            size[lo as usize] += size[hi as usize];
+        } else {
+            refused += 1;
+        }
+    }
+    (uf, refused)
+}
+
+/// True when some unique id occurs on more than one record.
+fn ids_repeat(ids: &Ids) -> bool {
+    match ids {
+        Ids::Int(v) => {
+            let mut sorted = v.clone();
+            sorted.par_sort_unstable();
+            sorted.windows(2).any(|w| w[0] == w[1])
+        }
+        Ids::Str(a) => {
+            let mut sorted: Vec<&str> = a.iter().collect();
+            sorted.par_sort_unstable();
+            sorted.windows(2).any(|w| w[0] == w[1])
+        }
+    }
+}
+
 fn id_field(name: &str, ids: &Ids) -> Field {
     let dtype = match ids {
         Ids::Int(_) => DataType::Int64,
@@ -492,13 +550,17 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     let (tx, rx) = mpsc::sync_channel::<Vec<Scored>>(64);
     let mut stats = PredictStats::default();
 
-    let (kept, uf) = std::thread::scope(|scope| -> Result<(u64, Option<UnionFind>)> {
+    // Size-aware linking needs every link before it merges anything; plain
+    // connected components are merged as the pairs arrive.
+    let collect_links = opts.size_penalty > 0.0 && opts.clusters.is_some();
+    let (kept, uf, mut links) = std::thread::scope(|scope| -> Result<(u64, Option<UnionFind>, Vec<Link>)> {
         // A single writer thread turns kept pairs into output batches and
         // cluster merges while the worker threads keep comparing.
         let cmp_ref = cmp;
         let schema = schema.clone();
-        let writer = scope.spawn(move || -> Result<(u64, Option<UnionFind>)> {
+        let writer = scope.spawn(move || -> Result<(u64, Option<UnionFind>, Vec<Link>)> {
             let mut uf = opts.clusters.as_ref().map(|_| UnionFind { parent: (0..ds.n as u32).collect() });
+            let mut links: Vec<Link> = Vec::new();
             let mut kept = 0u64;
             let mut levels = vec![0u8; cmp_ref.len()];
             let thread_cpu = crate::timing::thread_cpu_seconds;
@@ -506,7 +568,9 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
             let cpu_start = thread_cpu();
             for mut rows in rx {
                 let t0 = thread_cpu();
-                if let Some(uf) = &mut uf {
+                if collect_links {
+                    links.extend(rows.iter().filter(|r| r.2 >= cluster_weight).map(|&(a, b, w, _)| (a, b, w)));
+                } else if let Some(uf) = &mut uf {
                     for &(a, b, w, _) in &rows {
                         if w >= cluster_weight {
                             uf.union(a, b);
@@ -564,7 +628,7 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
             crate::timing::add("predict.writer_thread.encode", 0.0, t_write);
             crate::timing::add("predict.writer_thread.finish", 0.0, thread_cpu() - t0);
             crate::timing::add("predict.writer_thread.total", 0.0, thread_cpu() - cpu_start);
-            Ok((kept, uf))
+            Ok((kept, uf, links))
         });
 
         let span = crate::timing::span("predict.scan");
@@ -597,7 +661,18 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     })?;
     stats.pairs_kept = kept;
 
-    if let (Some(path), Some(uf)) = (&opts.clusters, uf) {
+    if let (Some(path), Some(mut uf)) = (&opts.clusters, uf) {
+        if collect_links {
+            let _span = crate::timing::span("predict.cluster_links");
+            let (linked, refused) = link_by_size(ds.n, &mut links, cluster_weight, opts.size_penalty);
+            log!(
+                "size-aware linking: {} links at or above the cluster threshold, {refused} too weak for the groups they would join",
+                links.len()
+            );
+            stats.cluster_links = Some((links.len() as u64, refused));
+            uf = linked;
+        }
+        drop(links);
         let span = crate::timing::span("predict.cluster_roots");
         // A record's parent never has a larger index, so one forward pass
         // resolves every root.
@@ -618,18 +693,38 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
 
         drop(span);
         let _span = crate::timing::span("predict.cluster_write");
-        let schema = Arc::new(Schema::new(vec![id_field("unique_id", &ds.ids), id_field("cluster_id", &ds.ids)]));
+        // When records are linked across sources, an id only identifies a
+        // record together with its source; and if the sources reuse each
+        // other's ids, a cluster is named after its first record's source
+        // and id (as Splink does), since the id alone would be ambiguous.
+        let qualified_ids = with_sources && ids_repeat(&ds.ids);
+        let source_name = |record: u32| ds.source_names[ds.source[record as usize] as usize].as_str();
+        let mut fields = vec![id_field("unique_id", &ds.ids)];
+        if with_sources {
+            fields.push(Field::new("source_dataset", DataType::Utf8, false));
+        }
+        fields.push(if qualified_ids { Field::new("cluster_id", DataType::Utf8, false) } else { id_field("cluster_id", &ds.ids) });
+        let schema = Arc::new(Schema::new(fields));
         let mut sink = Sink::create(path, schema.clone())?;
         sink.write_groups(ds.n.div_ceil(ROW_GROUP_ROWS), |group| {
             let start = group * ROW_GROUP_ROWS;
             let end = (start + ROW_GROUP_ROWS).min(ds.n);
-            Ok(RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    id_array(&ds.ids, start as u32..end as u32),
-                    id_array(&ds.ids, roots[start..end].iter().copied()),
-                ],
-            )?)
+            let mut columns = vec![id_array(&ds.ids, start as u32..end as u32)];
+            if with_sources {
+                columns.push(Arc::new(StringArray::from_iter_values((start as u32..end as u32).map(source_name))));
+            }
+            columns.push(if qualified_ids {
+                Arc::new(StringArray::from_iter_values(roots[start..end].iter().map(|&root| {
+                    let id = match &ds.ids {
+                        Ids::Int(v) => v[root as usize].to_string(),
+                        Ids::Str(a) => a.get(root).to_string(),
+                    };
+                    format!("{}-__-{id}", source_name(root))
+                })))
+            } else {
+                id_array(&ds.ids, roots[start..end].iter().copied())
+            });
+            Ok(RecordBatch::try_new(schema.clone(), columns)?)
         })?;
         sink.finish()?;
     }
@@ -784,5 +879,99 @@ mod tests {
         assert!(Scorer::new(&ds, &cmp, &model(0.9), 0.0).cut.is_some());
         assert!(Scorer::new(&ds, &cmp, &model(0.0), 0.0).cut.is_none());
         assert!(Scorer::new(&ds, &cmp, &model(0.9), f64::NEG_INFINITY).cut.is_none());
+    }
+
+    /// The groups as sorted lists of members, sorted.
+    fn groups(mut uf: UnionFind) -> Vec<Vec<u32>> {
+        let n = uf.parent.len() as u32;
+        let mut by_root: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+        for r in 0..n {
+            by_root.entry(uf.find(r)).or_default().push(r);
+        }
+        by_root.into_values().collect()
+    }
+
+    #[test]
+    fn size_aware_linking_refuses_weak_bridges() {
+        // Two tight triangles {0,1,2} and {3,4,5} joined by one borderline
+        // pair (2,3); record 6 hangs off record 5 by a moderate link.
+        let links: Vec<Link> = vec![
+            (0, 1, 20.0),
+            (1, 2, 18.0),
+            (0, 2, 19.0),
+            (3, 4, 20.0),
+            (4, 5, 17.0),
+            (3, 5, 21.0),
+            (2, 3, 2.5),
+            (5, 6, 2.0),
+        ];
+        // Threshold weight 0 (probability 0.5), 1 bit per doubling: the
+        // bridge needs log2(3 * 3) = 3.17 bits and has 2.5; record 6 needs
+        // log2(3 * 1) = 1.58 bits and has 2.
+        let (uf, refused) = link_by_size(7, &mut links.clone(), 0.0, 1.0);
+        assert_eq!(groups(uf), [vec![0, 1, 2], vec![3, 4, 5, 6]]);
+        assert_eq!(refused, 1);
+        // The order the links arrive in does not matter.
+        let mut reversed: Vec<Link> = links.iter().rev().copied().collect();
+        let (uf, _) = link_by_size(7, &mut reversed, 0.0, 1.0);
+        assert_eq!(groups(uf), [vec![0, 1, 2], vec![3, 4, 5, 6]]);
+        // A smaller penalty lets the bridge through: 0.5 * 3.17 = 1.58 <= 2.5.
+        let (uf, refused) = link_by_size(7, &mut links.clone(), 0.0, 0.5);
+        assert_eq!(groups(uf), [vec![0, 1, 2, 3, 4, 5, 6]]);
+        assert_eq!(refused, 0);
+        // A heavier one also drops record 6: 1.5 * 1.58 = 2.38 > 2.
+        let (uf, refused) = link_by_size(7, &mut links.clone(), 0.0, 1.5);
+        assert_eq!(groups(uf), [vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+        assert_eq!(refused, 2);
+        // The threshold weight is added to the bar: (4, 5) has 17 and now needs 16 + log2(2) = 17.
+        let (uf, _) = link_by_size(7, &mut links.clone(), 16.0, 1.0);
+        assert_eq!(groups(uf), [vec![0, 1, 2], vec![3, 4, 5], vec![6]]);
+    }
+
+    #[test]
+    fn size_aware_linking_with_no_penalty_is_connected_components() {
+        let mut seed = 99u64;
+        let mut next = move |n: u64| {
+            seed = crate::blocking::mix64(seed);
+            seed % n
+        };
+        for round in 0..20 {
+            let n = 50 + round * 40;
+            let links: Vec<Link> = (0..n * 2 / 3)
+                .map(|_| (next(n as u64) as u32, next(n as u64) as u32, next(4000) as f64 / 100.0 - 5.0))
+                .filter(|l| l.0 != l.1)
+                .collect();
+            let cluster_weight = 3.0;
+            let mut plain = UnionFind { parent: (0..n as u32).collect() };
+            for &(a, b, w) in &links {
+                if w >= cluster_weight {
+                    plain.union(a, b);
+                }
+            }
+            let mut strong: Vec<Link> = links.iter().copied().filter(|l| l.2 >= cluster_weight).collect();
+            let (sized, refused) = link_by_size(n, &mut strong, cluster_weight, 0.0);
+            assert_eq!(refused, 0);
+            // Same groups and the same representative (the smallest record) for each.
+            let (mut plain, mut sized) = (plain, sized);
+            for r in 0..n as u32 {
+                assert_eq!(plain.find(r), sized.find(r));
+            }
+            // With a penalty the groups only ever get finer.
+            let (mut finer, _) = link_by_size(n, &mut strong, cluster_weight, 2.0);
+            for r in 0..n as u32 {
+                assert_eq!(plain.find(finer.find(r)), plain.find(r));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_ids_are_detected() {
+        assert!(!ids_repeat(&Ids::Int(vec![3, 1, 2])));
+        assert!(ids_repeat(&Ids::Int(vec![3, 1, 3])));
+        let mut arena = crate::data::StrArena::default();
+        for id in ["a", "b", "a"] {
+            arena.push(id);
+        }
+        assert!(ids_repeat(&Ids::Str(arena)));
     }
 }
