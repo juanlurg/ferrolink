@@ -307,11 +307,12 @@ fn main() -> Result<()> {
                 let Some((a, b)) = line.split_once('\t') else { bail!("expected two tab-separated values: {line:?}") };
                 writeln!(
                     out,
-                    "{}\t{}\t{:?}\t{:?}",
+                    "{}\t{}\t{:?}\t{:?}\t{:?}",
                     metrics::levenshtein_bounded_str(a, b, 1_000_000),
                     metrics::damerau_levenshtein_str(a, b),
                     metrics::jaro_str(a, b),
                     metrics::jaro_winkler_str(a, b),
+                    compare::parse_days_strict(a),
                 )?;
             }
             out.flush()?;

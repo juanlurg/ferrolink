@@ -133,6 +133,8 @@ struct Compiled {
     /// Numeric reading of each distinct value (NaN when it does not parse);
     /// empty unless a level needs it.
     numeric: Vec<f64>,
+    /// Per distinct value: counts as missing for this comparison. Empty when unused.
+    invalid: Vec<bool>,
     text: Text,
     /// One per distinct value; empty when `text` is `Unused` or `Wide`.
     signatures: Vec<Signature>,
@@ -199,6 +201,39 @@ fn parse_days(s: &str) -> f64 {
     (era * 146_097 + doe - 719_468) as f64
 }
 
+/// Days since 1970-01-01 for a value DuckDB's `try_strptime(v, '%Y-%m-%d')`
+/// accepts, NaN otherwise: optional ASCII whitespace around
+/// `Y{1,4}-M{1,2}-D{1,2}` naming a real (proleptic Gregorian) date.
+pub fn parse_days_strict(s: &str) -> f64 {
+    let s = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let mut parts = s.split('-');
+    let (Some(y), Some(m), Some(d), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return f64::NAN;
+    };
+    let field = |t: &str, max_len: usize| -> Option<i64> {
+        (!t.is_empty() && t.len() <= max_len && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
+    };
+    let (Some(y), Some(m), Some(d)) = (field(y, 4), field(m, 2), field(d, 2)) else {
+        return f64::NAN;
+    };
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_len = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + leap as i64,
+        _ => return f64::NAN,
+    };
+    if d < 1 || d > month_len {
+        return f64::NAN;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) as f64
+}
+
 impl<'a> Comparer<'a> {
     pub fn new(ds: &'a Dataset, settings: &Settings) -> Result<Comparer<'a>> {
         let mut comps = Vec::new();
@@ -210,7 +245,9 @@ impl<'a> Comparer<'a> {
                 bail!("comparison on {:?} mixes abs_diff and days_within", c.column);
             }
             let values = &ds.columns[col].values;
-            let numeric = if wants_date {
+            let numeric: Vec<f64> = if c.strict_dates {
+                values.iter().map(parse_days_strict).collect()
+            } else if wants_date {
                 values.iter().map(parse_days).collect()
             } else if wants_number {
                 values.iter().map(|v| v.parse::<f64>().unwrap_or(f64::NAN)).collect()
@@ -248,6 +285,7 @@ impl<'a> Comparer<'a> {
                 col,
                 levels: c.levels.clone(),
                 lev_max: lev_max.max().unwrap_or(0),
+                invalid: if c.invalid_dates_as_null { numeric.iter().map(|x| x.is_nan()).collect() } else { Vec::new() },
                 numeric,
                 text,
                 signatures,
@@ -320,6 +358,9 @@ impl<'a> Comparer<'a> {
     fn level_of(&self, c: &Compiled, a: u32, b: u32, bounds: impl FnOnce() -> Bounds) -> u8 {
         let n = c.levels.len() as u8;
         if a == NULL || b == NULL {
+            return n + 1;
+        }
+        if !c.invalid.is_empty() && (c.invalid[a as usize] || c.invalid[b as usize]) {
             return n + 1;
         }
         if a == b {
@@ -595,5 +636,11 @@ mod tests {
         assert_eq!(parse_days("2024-02-29 10:00:00"), 19782.0);
         assert!(parse_days("12/01/1990").is_nan());
         assert!(parse_days("1990-13-01").is_nan());
+        assert_eq!(parse_days_strict("2000-03-01"), 11017.0);
+        assert_eq!(parse_days_strict(" 2000-3-1\t"), 11017.0);
+        assert_eq!(parse_days_strict("0-1-1"), -719528.0);
+        for bad in ["2021-02-29", "2020-02-05x", "2020-02-05T00:00:00", "02020-01-01", "2020-001-01", "+2020-01-01", "2020-01", ""] {
+            assert!(parse_days_strict(bad).is_nan(), "{bad}");
+        }
     }
 }

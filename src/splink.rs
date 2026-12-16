@@ -229,6 +229,19 @@ impl<'a> Cur<'a> {
         let (b, sb) = self.level_col()?;
         (a == b && sa != sb).then_some(a)
     }
+    /// `try_strptime("col_l", '%Y-%m-%d')`: `(column, side)`.
+    fn parsed_date(&mut self) -> Option<(String, char)> {
+        self.kw("try_strptime")?;
+        self.sym("(")?;
+        let col = self.level_col()?;
+        self.sym(",")?;
+        match self.toks.get(self.pos) {
+            Some(Tok::Str(f)) if f == DATE_FORMAT => self.pos += 1,
+            _ => return None,
+        }
+        self.sym(")")?;
+        Some(col)
+    }
     /// `l.col` / `r."col"` as used in blocking rules: `(column, side)`.
     fn rule_col(&mut self) -> Option<(String, char)> {
         let side = self.name()?;
@@ -250,8 +263,15 @@ impl<'a> Cur<'a> {
 enum Cond {
     Else,
     Null(String),
+    /// `try_strptime(c, '%Y-%m-%d') IS NULL` on either side.
+    NullUnlessDate(String),
     Level(String, Level),
+    /// Absolute difference in seconds between the two values parsed as dates.
+    DateDiff(String, f64),
 }
+
+/// The only date format the strict parser reproduces.
+const DATE_FORMAT: &str = "%Y-%m-%d";
 
 fn whole_u32(x: f64) -> Option<u32> {
     (x >= 0.0 && x.fract() == 0.0 && x <= u32::MAX as f64).then_some(x as u32)
@@ -277,6 +297,47 @@ fn recognise_level(toks: &[Tok]) -> Option<Cond> {
         })();
         if let Some(col) = parsed {
             return Some(Cond::Null(col));
+        }
+    }
+    // try_strptime("c_l", fmt) IS NULL OR try_strptime("c_r", fmt) IS NULL
+    {
+        let mut c = Cur::new(toks);
+        let parsed = (|| {
+            let (a, sa) = c.parsed_date()?;
+            c.kw("is")?;
+            c.kw("null")?;
+            c.kw("or")?;
+            let (b, sb) = c.parsed_date()?;
+            c.kw("is")?;
+            c.kw("null")?;
+            (a == b && sa != sb && c.done()).then_some(a)
+        })();
+        if let Some(col) = parsed {
+            return Some(Cond::NullUnlessDate(col));
+        }
+    }
+    // ABS(EPOCH(try_strptime("c_l", fmt)) - EPOCH(try_strptime("c_r", fmt))) <= seconds
+    {
+        let mut c = Cur::new(toks);
+        let parsed = (|| {
+            c.kw("abs")?;
+            c.sym("(")?;
+            c.kw("epoch")?;
+            c.sym("(")?;
+            let (a, sa) = c.parsed_date()?;
+            c.sym(")")?;
+            c.sym("-")?;
+            c.kw("epoch")?;
+            c.sym("(")?;
+            let (b, sb) = c.parsed_date()?;
+            c.sym(")")?;
+            c.sym(")")?;
+            c.sym("<=")?;
+            let secs = c.num()?;
+            (a == b && sa != sb && c.done()).then_some(Cond::DateDiff(a, secs))
+        })();
+        if parsed.is_some() {
+            return parsed;
         }
     }
     // "c_l" = "c_r"
@@ -344,8 +405,8 @@ fn recognise_level(toks: &[Tok]) -> Option<Cond> {
 fn explain_unsupported(toks: &[Tok]) -> &'static str {
     let has = |name: &str| toks.iter().any(|t| is_kw(t, name));
     if has("try_strptime") || has("epoch") || has("strptime") {
-        "date/time difference on parsed dates (AbsoluteDateDifference / DateOfBirthComparison); ferrolink's days_within \
-         parses dates differently from DuckDB's try_strptime, so it is not mapped automatically"
+        "date/time parsing other than try_strptime(col, '%Y-%m-%d') on a text column (native DATE/TIMESTAMP columns, \
+         other formats and time-of-day differences are not reproduced)"
     } else if has("regexp_extract") {
         "regexp_extract() column transform (EmailComparison / PostcodeComparison / valid_string_pattern)"
     } else if has("jaccard") {
@@ -426,6 +487,7 @@ fn import_comparison(
     let (mut seen_null, mut seen_else) = (false, false);
     let mut else_raw: Option<Raw> = None;
     let mut tf: Option<(f64, Option<f64>)> = None; // (weight, minimum u)
+    let (mut strict_dates, mut invalid_dates_as_null) = (false, false);
 
     for (i, level) in levels.iter().enumerate() {
         let Some(obj) = level.as_object() else {
@@ -459,7 +521,21 @@ fn import_comparison(
         };
         let has_tf = obj.get("tf_adjustment_column").is_some_and(|v| !v.is_null());
         let lp = || -> Raw { (label.clone(), f64_field(obj, "m_probability"), f64_field(obj, "u_probability")) };
+        // Date levels are ordinary levels once the date reading is recorded.
+        let cond = match cond {
+            Cond::NullUnlessDate(col) => {
+                strict_dates = true;
+                invalid_dates_as_null = true;
+                Cond::Null(col)
+            }
+            Cond::DateDiff(col, secs) => {
+                strict_dates = true;
+                Cond::Level(col, Level::DaysWithin(secs / 86_400.0))
+            }
+            other => other,
+        };
         match cond {
+            Cond::NullUnlessDate(_) | Cond::DateDiff(..) => unreachable!(),
             Cond::Null(col) => {
                 if !declared_null {
                     errors.push(format!(
@@ -541,6 +617,8 @@ fn import_comparison(
         term_frequency: tf.is_some(),
         tf_minimum_u_value: tf.and_then(|t| t.1),
         tf_adjustment_weight: tf.map(|t| t.0).filter(|&w| w != 1.0),
+        strict_dates,
+        invalid_dates_as_null,
     };
     raw.push(else_raw?);
     let n = raw.len();
@@ -834,11 +912,20 @@ pub fn export(model: &Model) -> Result<Value> {
     for (c, p) in s.comparisons.iter().zip(&model.comparisons) {
         let col = &c.column;
         let (l, r) = (format!("\"{col}_l\""), format!("\"{col}_r\""));
-        let mut levels = vec![json!({
-            "sql_condition": format!("{l} IS NULL OR {r} IS NULL"),
-            "label_for_charts": format!("{col} is NULL"),
-            "is_null_level": true,
-        })];
+        let date = |side: &str| format!("try_strptime({side}, '{DATE_FORMAT}')");
+        let mut levels = vec![if c.invalid_dates_as_null {
+            json!({
+                "sql_condition": format!("{} IS NULL OR {} IS NULL", date(&l), date(&r)),
+                "label_for_charts": format!("transformed {col} is NULL"),
+                "is_null_level": true,
+            })
+        } else {
+            json!({
+                "sql_condition": format!("{l} IS NULL OR {r} IS NULL"),
+                "label_for_charts": format!("{col} is NULL"),
+                "is_null_level": true,
+            })
+        }];
         for (i, (level, lp)) in c.levels.iter().zip(&p.levels).enumerate() {
             let (sql, label) = match *level {
                 Level::Exact => (format!("{l} = {r}"), format!("Exact match on {col}")),
@@ -859,8 +946,13 @@ pub fn export(model: &Model) -> Result<Value> {
                 Level::AbsDiff(x) => {
                     (format!("ABS({l} - {r}) <= {}", num(x)), format!("Absolute difference of '{col}' <= {}", num(x)))
                 }
+                Level::DaysWithin(days) if c.strict_dates => (
+                    format!("ABS(EPOCH({}) - EPOCH({})) <= {}", date(&l), date(&r), num(days * 86_400.0)),
+                    format!("Abs date difference <= {} days", num(days)),
+                ),
                 Level::DaysWithin(_) => bail!(
-                    "cannot export comparison on {col:?}: days_within parses dates differently from DuckDB's try_strptime"
+                    "cannot export comparison on {col:?}: days_within without `strict_dates: true` reads dates more \
+                     leniently than DuckDB's try_strptime"
                 ),
             };
             let mut obj = json!({
@@ -941,6 +1033,14 @@ mod tests {
             Some(Cond::Level("first name".into(), Level::JaroWinkler(0.92)))
         );
         assert_eq!(level("ABS(\"age_l\" - \"age_r\") <= 5"), Some(Cond::Level("age".into(), Level::AbsDiff(5.0))));
+        assert_eq!(
+            level("ABS(EPOCH(try_strptime(\"dob_l\", '%Y-%m-%d')) - EPOCH(try_strptime(\"dob_r\", '%Y-%m-%d'))) <= 2629800.0"),
+            Some(Cond::DateDiff("dob".into(), 2629800.0))
+        );
+        assert_eq!(
+            level("try_strptime(\"dob_l\", '%Y-%m-%d') IS NULL OR try_strptime(\"dob_r\", '%Y-%m-%d') IS NULL"),
+            Some(Cond::NullUnlessDate("dob".into()))
+        );
     }
 
     #[test]
@@ -955,8 +1055,9 @@ mod tests {
             "(\"a_l\" = \"a_r\") AND (\"b_l\" = \"b_r\")",
             "\"first_name_l\" = \"surname_r\" AND \"first_name_r\" = \"surname_l\"",
             "array_length(list_intersect(\"arr_l\", \"arr_r\")) >= 1",
-            "ABS(EPOCH(try_strptime(\"dob_l\", '%Y-%m-%d')) - EPOCH(try_strptime(\"dob_r\", '%Y-%m-%d'))) <= 2629800.0",
-            "try_strptime(\"dob_l\", '%Y-%m-%d') IS NULL OR try_strptime(\"dob_r\", '%Y-%m-%d') IS NULL",
+            "ABS(EPOCH(try_strptime(\"dob_l\", '%d/%m/%Y')) - EPOCH(try_strptime(\"dob_r\", '%d/%m/%Y'))) <= 2629800.0",
+            "ABS(EPOCH(\"dob_l\") - EPOCH(\"dob_r\")) <= 2629800.0",
+            "try_strptime(\"dob_l\", '%Y-%m-%dT%H:%M:%SZ') IS NULL OR try_strptime(\"dob_r\", '%Y-%m-%dT%H:%M:%SZ') IS NULL",
             "\"c_l\" = 'M' AND \"c_r\" = 'M'",
         ] {
             assert_eq!(level(sql), None, "{sql}");
