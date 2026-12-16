@@ -19,6 +19,8 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, Parq
 use parquet::basic::Encoding;
 use rayon::prelude::*;
 
+use crate::blocking::Scatter;
+
 /// Id of a missing value.
 pub const NULL: u32 = u32::MAX;
 
@@ -166,7 +168,9 @@ struct Interner {
     /// Hash of every distinct value, so growing the table never rereads the
     /// strings and a dictionary can be merged into another without rehashing.
     hashes: Vec<u64>,
-    table: HashTable<u32>,
+    /// Ids by value, split by hash into shards so that a big dictionary can
+    /// be extended by several threads at once (see `absorb`).
+    tables: Vec<HashTable<u32>>,
     hasher: ahash::RandomState,
     counts: Vec<u32>,
     lowercase: bool,
@@ -175,10 +179,14 @@ struct Interner {
 
 impl Interner {
     fn new(lowercase: bool) -> Self {
+        Self::with_shards(lowercase, 1)
+    }
+
+    fn with_shards(lowercase: bool, shards: usize) -> Self {
         Interner {
             arena: StrArena::default(),
             hashes: Vec::new(),
-            table: HashTable::new(),
+            tables: (0..shards).map(|_| HashTable::new()).collect(),
             hasher: ahash::RandomState::with_seeds(1, 2, 3, 4),
             counts: Vec::new(),
             lowercase,
@@ -186,18 +194,26 @@ impl Interner {
         }
     }
 
+    /// The shard holding values with this hash. Mixed first, so that neither
+    /// the bucket nor the tag bits of the hash are fixed within a shard.
+    #[inline]
+    fn shard(&self, hash: u64) -> usize {
+        ((hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize * self.tables.len()) >> 32
+    }
+
     /// Id of an already normalised `value` with hash `hash`, counted `count` times.
     #[inline]
     fn intern_hashed(&mut self, value: &str, hash: u64, count: u32) -> u32 {
+        let shard = self.shard(hash);
         let (arena, hashes) = (&self.arena, &self.hashes);
-        let found = self.table.find(hash, |&id| hashes[id as usize] == hash && arena.get(id) == value).copied();
+        let found = self.tables[shard].find(hash, |&id| hashes[id as usize] == hash && arena.get(id) == value).copied();
         let id = match found {
             Some(id) => id,
             None => {
                 let id = self.arena.push(value);
                 self.hashes.push(hash);
                 let hashes = &self.hashes;
-                self.table.insert_unique(hash, id, |&id| hashes[id as usize]);
+                self.tables[shard].insert_unique(hash, id, |&id| hashes[id as usize]);
                 self.counts.push(0);
                 id
             }
@@ -221,13 +237,117 @@ impl Interner {
         id
     }
 
-    /// Adds every value of `other` (a dictionary built with the same
-    /// normalisation), returning the id each of its ids maps to.
-    fn absorb(&mut self, other: &Interner) -> Vec<u32> {
-        let n = other.arena.len();
-        let hashes = &self.hashes;
-        self.table.reserve(n, |&id| hashes[id as usize]);
-        (0..n).map(|i| self.intern_hashed(other.arena.get(i as u32), other.hashes[i], other.counts[i])).collect()
+    /// Adds every value of the dictionaries `others` (built with the same
+    /// normalisation), in order, returning for each the id its ids map to.
+    /// New values get ids in the order they appear in `others`, exactly as
+    /// interning them one by one would, but the lookups run in parallel:
+    /// each shard of the table is handled by one thread.
+    ///
+    /// `growth` is how many times more new values the caller expects later,
+    /// so the tables can be sized once.
+    fn absorb(&mut self, others: &[&Interner], growth: f64) -> Vec<Vec<u32>> {
+        const NEW: u32 = u32::MAX;
+        const REPEAT: u32 = u32::MAX - 1;
+        let shards = self.tables.len();
+        // Ids of each dictionary's values by shard.
+        let by_shard: Vec<Vec<Vec<u32>>> = others
+            .par_iter()
+            .map(|other| {
+                let mut lists = vec![Vec::new(); shards];
+                for (i, &hash) in other.hashes.iter().enumerate() {
+                    lists[self.shard(hash)].push(i as u32);
+                }
+                lists
+            })
+            .collect();
+        let mut remaps: Vec<Vec<u32>> = others.iter().map(|other| vec![0u32; other.arena.len()]).collect();
+
+        // Look every value up. Values not in the table yet are new, or repeat
+        // a value that is new in an earlier dictionary of `others`.
+        struct Found {
+            new: Vec<(u32, u32)>,
+            /// (dictionary, id, dictionary and id of the first appearance)
+            repeats: Vec<(u32, u32, u32, u32)>,
+        }
+        let found: Vec<Found> = {
+            let out: Vec<Scatter<u32>> = remaps.iter_mut().map(|r| Scatter::new(r)).collect();
+            let (arena, hashes, tables) = (&self.arena, &self.hashes, &self.tables);
+            (0..shards)
+                .into_par_iter()
+                .map(|shard| {
+                    let mut fresh: HashTable<(u32, u32)> = HashTable::new();
+                    let mut found = Found { new: Vec::new(), repeats: Vec::new() };
+                    for (w, other) in others.iter().enumerate() {
+                        for &i in &by_shard[w][shard] {
+                            let (value, hash) = (other.arena.get(i), other.hashes[i as usize]);
+                            let known = tables[shard].find(hash, |&id| hashes[id as usize] == hash && arena.get(id) == value);
+                            let code = match known {
+                                Some(&id) => id,
+                                None => {
+                                    let same = |&(w0, i0): &(u32, u32)| {
+                                        let first = others[w0 as usize];
+                                        first.hashes[i0 as usize] == hash && first.arena.get(i0) == value
+                                    };
+                                    match fresh.find(hash, same) {
+                                        Some(&(w0, i0)) => {
+                                            found.repeats.push((w as u32, i, w0, i0));
+                                            REPEAT
+                                        }
+                                        None => {
+                                            fresh.insert_unique(hash, (w as u32, i), |&(w0, i0)| others[w0 as usize].hashes[i0 as usize]);
+                                            found.new.push((w as u32, i));
+                                            NEW
+                                        }
+                                    }
+                                }
+                            };
+                            // Safety: each value belongs to exactly one shard.
+                            unsafe { out[w].set(i as usize, code) };
+                        }
+                    }
+                    found
+                })
+                .collect()
+        };
+
+        // Number the new values in order of appearance.
+        for (other, remap) in others.iter().zip(&mut remaps) {
+            for (i, slot) in remap.iter_mut().enumerate() {
+                if *slot == NEW {
+                    *slot = self.arena.push(other.arena.get(i as u32));
+                    self.hashes.push(other.hashes[i]);
+                }
+            }
+        }
+        self.counts.resize(self.arena.len(), 0);
+
+        // Enter the new values in the tables, resolve the repeats, add up the counts.
+        {
+            let out: Vec<Scatter<u32>> = remaps.iter_mut().map(|r| Scatter::new(r)).collect();
+            let counts = Scatter::new(&mut self.counts);
+            let hashes = &self.hashes;
+            self.tables.par_iter_mut().zip(found).enumerate().for_each(|(shard, (table, found))| {
+                table.reserve((found.new.len() as f64 * (1.0 + growth)) as usize, |&id| hashes[id as usize]);
+                // Safety: every position touched here holds a value of this shard,
+                // and every id of `counts` touched belongs to a value of this shard.
+                unsafe {
+                    for &(w, i) in &found.new {
+                        let id = out[w as usize].get(i as usize);
+                        table.insert_unique(hashes[id as usize], id, |&id| hashes[id as usize]);
+                    }
+                    for &(w, i, w0, i0) in &found.repeats {
+                        out[w as usize].set(i as usize, out[w0 as usize].get(i0 as usize));
+                    }
+                    for (w, other) in others.iter().enumerate() {
+                        for &i in &by_shard[w][shard] {
+                            let id = out[w].get(i as usize) as usize;
+                            counts.set(id, counts.get(id) + other.counts[i as usize]);
+                        }
+                    }
+                }
+            });
+        }
+        remaps
     }
 
     fn into_column(self, name: &str) -> Column {
@@ -329,7 +449,7 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     }
     let mut ids = IdBuilder::Int(Vec::new());
     let mut source: Vec<u8> = Vec::new();
-    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase)).collect();
+    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::with_shards(lowercase, 64)).collect();
     // Value ids, row-major.
     let mut rows: Vec<u32> = Vec::new();
 
@@ -575,17 +695,15 @@ fn load_parquet(
             })
             .collect();
         let wave_rows: usize = chunks.iter().map(|group| group.first().map_or(0, |chunk| chunk.ids.len())).sum();
+        // Going by this wave, how much more the rest of the file will bring.
+        let growth = (file_rows - done).saturating_sub(wave_rows) as f64 / wave_rows.max(1) as f64;
+        // remaps[c][w]
         let remaps: Vec<Vec<Vec<u32>>> = interners
-            .par_iter_mut()
+            .iter_mut()
             .enumerate()
             .map(|(c, interner)| {
-                // Size the table once for what the rest of the file will bring,
-                // going by this wave, instead of regrowing it wave after wave.
-                let distinct: usize = chunks.iter().map(|group| group[c].dict.arena.len()).sum();
-                let expected = (distinct as f64 * (file_rows - done) as f64 / wave_rows.max(1) as f64) as usize;
-                let hashes = &interner.hashes;
-                interner.table.reserve(expected.min(file_rows - done), |&id| hashes[id as usize]);
-                chunks.iter().map(|group| interner.absorb(&group[c].dict)).collect()
+                let dicts: Vec<&Interner> = chunks.iter().map(|group| &group[c].dict).collect();
+                interner.absorb(&dicts, growth)
             })
             .collect();
         drop(span);

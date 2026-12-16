@@ -43,20 +43,29 @@ pub struct BlockStats {
 }
 
 /// A slice several threads write at positions no two of them share.
-struct Scatter<'a, T>(&'a [std::cell::UnsafeCell<T>]);
+pub struct Scatter<'a, T>(&'a [std::cell::UnsafeCell<T>]);
 
 unsafe impl<T: Send> Sync for Scatter<'_, T> {}
 
 impl<'a, T> Scatter<'a, T> {
-    fn new(slice: &'a mut [T]) -> Self {
+    pub fn new(slice: &'a mut [T]) -> Self {
         // UnsafeCell<T> has the same layout as T.
         Scatter(unsafe { &*(slice as *mut [T] as *const [std::cell::UnsafeCell<T>]) })
     }
 
     /// Safety: no other thread may read or write position `at` meanwhile.
     #[inline]
-    unsafe fn set(&self, at: usize, value: T) {
+    pub unsafe fn set(&self, at: usize, value: T) {
         unsafe { *self.0[at].get() = value };
+    }
+
+    /// Safety: no other thread may write position `at` meanwhile.
+    #[inline]
+    pub unsafe fn get(&self, at: usize) -> T
+    where
+        T: Copy,
+    {
+        unsafe { *self.0[at].get() }
     }
 }
 
