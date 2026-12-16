@@ -256,6 +256,10 @@ that says what and why, rather than approximated:
     term frequencies is refused, since Splink would read the frequencies
     from it.
   - -0.0 in a floating-point column is read as 0.0, as SQL compares them.
+  - CSV input gets a note: Splink reads CSV through DuckDB, which infers a
+    type per column, so `1` and `1.0` (or `007` and `7`) are the same number
+    there and different values here. For equal scores give both tools the
+    same Parquet file.
 - **Exporting.** `export-splink` refuses `lowercase: true`, `max_block_size`
   and `days_within` without `strict_dates`, which Splink settings cannot
   express, and warns when the model was trained without `raw_values`: Splink
