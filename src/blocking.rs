@@ -333,6 +333,16 @@ fn group_by_key(key: &[u32], n_keys: usize) -> (Vec<u32>, Vec<u32>) {
     (offsets, members)
 }
 
+/// Whether to run the copies of the hot loops compiled for CPUs with a
+/// population-count instruction: the CPU must have it, and setting the
+/// environment variable `FERROLINK_NO_POPCNT` forces the portable copies
+/// (same results, slower; there to exercise the path old CPUs take).
+#[cfg(target_arch = "x86_64")]
+pub fn use_popcnt() -> bool {
+    static USE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USE.get_or_init(|| std::is_x86_feature_detected!("popcnt") && std::env::var_os("FERROLINK_NO_POPCNT").is_none())
+}
+
 /// Block indexes (and the compiled comparisons) built so far, so training
 /// and prediction share them.
 pub struct IndexCache<'a> {
@@ -555,8 +565,8 @@ impl PairScan<'_> {
                 // is compiled for CPUs with a population-count instruction
                 // (every x86-64 CPU since about 2008) and picked at run time.
                 #[cfg(target_arch = "x86_64")]
-                if std::is_x86_feature_detected!("popcnt") {
-                    // SAFETY: the CPU was just checked for the feature.
+                if use_popcnt() {
+                    // SAFETY: `use_popcnt` is only true when the CPU has the feature.
                     return unsafe { self.scan_batch_popcnt(units, gather, visitor) };
                 }
                 self.scan_batch(units, gather, visitor)

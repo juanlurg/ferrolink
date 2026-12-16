@@ -129,8 +129,8 @@ fn random_pair_counts(ds: &Dataset, cmp: &Comparer, settings: &Settings) -> Patt
             .into_par_iter()
             .fold(empty, |h, chunk| {
                 #[cfg(target_arch = "x86_64")]
-                if std::is_x86_feature_detected!("popcnt") {
-                    // SAFETY: the CPU was just checked for the feature.
+                if crate::blocking::use_popcnt() {
+                    // SAFETY: `use_popcnt` is only true when the CPU has the feature.
                     return unsafe { sample_pairs_popcnt(ds, cmp, settings, h, chunk, CHUNK) };
                 }
                 sample_chunk(h, chunk)
