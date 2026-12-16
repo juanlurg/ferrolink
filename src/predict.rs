@@ -163,7 +163,7 @@ impl Scorer {
         (weight, pattern)
     }
 
-    /// Scores record `i` of a gathered block against every record after it,
+    /// Scores gathered record `i` against every record after it and before `end`,
     /// pushing the pairs that reach `keep_weight` to `buf`. Pairs whose weight
     /// is certain to fall short of `cut` are dropped with as few string
     /// comparisons as possible:
@@ -187,10 +187,11 @@ impl Scorer {
         local: &Gathered,
         records: &[u32],
         i: usize,
+        end: usize,
         skip: Option<&[u8]>,
         buf: &mut Buffer,
     ) {
-        let candidates = records.len() - i - 1;
+        let candidates = end - i - 1;
         let n_cmp = self.weights.len();
         let bounds = &mut buf.bounds;
         bounds.clear();
@@ -204,7 +205,7 @@ impl Scorer {
             if let Some(tf) = &self.tf[k] {
                 same += tf[a as usize] as f64;
             }
-            cmp.add_weights_row(k, local, i, same, self.best_distinct[k], bounds);
+            cmp.add_weights_row(k, local, i, end, same, self.best_distinct[k], bounds);
         }
         for t in 0..candidates {
             if skip.is_some_and(|s| s[t] != 0) {
@@ -331,11 +332,11 @@ impl PairVisitor<Gathered> for ScorePairs<'_> {
     }
 
     #[inline(always)]
-    fn visit_row(&self, buf: &mut Buffer, local: &Gathered, records: &[u32], i: usize, skip: Option<&[u8]>) {
+    fn visit_row(&self, buf: &mut Buffer, local: &Gathered, records: &[u32], i: usize, end: usize, skip: Option<&[u8]>) {
         if let Some(cut) = self.scorer.cut {
-            return self.scorer.score_row(cut, self.keep_weight, self.cmp, local, records, i, skip, buf);
+            return self.scorer.score_row(cut, self.keep_weight, self.cmp, local, records, i, end, skip, buf);
         }
-        for j in i + 1..records.len() {
+        for j in i + 1..end {
             if skip.is_some_and(|s| s[j - i - 1] != 0) {
                 continue;
             }
@@ -641,7 +642,7 @@ mod tests {
                     let skip: Option<Vec<u8>> =
                         (i % 3 == 0).then(|| (i + 1..ds.n).map(|j| (mix64((i * 1000 + j) as u64) % 4 == 0) as u8).collect());
                     let before = buf.compared;
-                    scorer.score_row(cut, keep, &cmp, &local, &everyone, i, skip.as_deref(), &mut buf);
+                    scorer.score_row(cut, keep, &cmp, &local, &everyone, i, ds.n, skip.as_deref(), &mut buf);
                     buf.flush();
                     let mut got: Vec<Scored> = rx.try_iter().flatten().collect();
                     got.sort_by_key(|r| r.1);

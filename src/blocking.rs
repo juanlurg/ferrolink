@@ -201,11 +201,11 @@ pub trait PairVisitor<L>: Sync {
     /// A fresh state for one batch of work.
     fn init(&self) -> Self::State;
 
-    /// Called for the pairs of `records[i]` with each of `records[i + 1..]`
+    /// Called for the pairs of `records[i]` with each of `records[i + 1..end]`
     /// (`local` describes `records`, position for position). When `skip` is
     /// given, `skip[t] != 0` means the pair with `records[i + 1 + t]` is not a
     /// candidate and must be left out.
-    fn visit_row(&self, state: &mut Self::State, local: &L, records: &[u32], i: usize, skip: Option<&[u8]>);
+    fn visit_row(&self, state: &mut Self::State, local: &L, records: &[u32], i: usize, end: usize, skip: Option<&[u8]>);
 }
 
 /// Adapts a pair of closures to `PairVisitor`.
@@ -227,8 +227,8 @@ where
     }
 
     #[inline(always)]
-    fn visit_row(&self, state: &mut S, local: &L, records: &[u32], i: usize, skip: Option<&[u8]>) {
-        for j in i + 1..records.len() {
+    fn visit_row(&self, state: &mut S, local: &L, records: &[u32], i: usize, end: usize, skip: Option<&[u8]>) {
+        for j in i + 1..end {
             if skip.is_some_and(|s| s[j - i - 1] != 0) {
                 continue;
             }
@@ -263,6 +263,11 @@ struct Unit {
 #[derive(Default)]
 struct Scratch<L> {
     local: L,
+    /// The records `local` describes: those of a few consecutive units.
+    records: Vec<u32>,
+    /// Per gathered unit: where its records start and end in `records`, and
+    /// how many of them are first records of the unit's pairs.
+    spans: Vec<(usize, usize, usize)>,
     /// `earlier_keys[e][i]`: key of local record `i` under earlier rule `e`.
     earlier_keys: Vec<Vec<u32>>,
     sources: Vec<u8>,
@@ -374,47 +379,65 @@ impl PairScan<'_> {
         let n_earlier = self.earlier.len();
         let mut state = visitor.init();
         let mut scratch = Scratch::<G::Local>::default();
-        for unit in units {
-            let block = unit.block as usize;
-            // Records from the unit's first one to the end of the block.
-            let records = &index.members[(index.offsets[block] + unit.from) as usize..index.offsets[block + 1] as usize];
-            gather.gather(records, &mut scratch.local);
+        // Units are taken a few at a time and their records gathered in one
+        // go. Small blocks are scattered all over the dataset; fetching the
+        // records of many of them in one independent run of loads lets the
+        // CPU overlap the cache misses instead of taking them block by block.
+        const GATHER_RECORDS: usize = 256;
+        let Scratch { local, records, spans, earlier_keys, sources, skip } = &mut scratch;
+        let mut next = 0;
+        while next < units.len() {
+            records.clear();
+            spans.clear();
+            while next < units.len() && (spans.is_empty() || records.len() < GATHER_RECORDS) {
+                let unit = &units[next];
+                let block = unit.block as usize;
+                // Records from the unit's first one to the end of the block.
+                let members = &index.members[(index.offsets[block] + unit.from) as usize..index.offsets[block + 1] as usize];
+                spans.push((records.len(), records.len() + members.len(), (unit.to - unit.from) as usize));
+                records.extend_from_slice(members);
+                next += 1;
+            }
+            gather.gather(records, local);
             if n_earlier > 0 {
-                scratch.earlier_keys.resize_with(n_earlier, Vec::new);
-                for (keys, earlier) in scratch.earlier_keys.iter_mut().zip(self.earlier) {
+                earlier_keys.resize_with(n_earlier, Vec::new);
+                for (keys, earlier) in earlier_keys.iter_mut().zip(self.earlier) {
                     keys.clear();
                     keys.extend(records.iter().map(|&r| earlier.key[r as usize]));
                 }
             }
             if cross_source_only {
-                scratch.sources.clear();
-                scratch.sources.extend(records.iter().map(|&r| self.ds.source[r as usize]));
+                sources.clear();
+                sources.extend(records.iter().map(|&r| self.ds.source[r as usize]));
             }
 
-            for i in 0..(unit.to - unit.from) as usize {
-                let skip = if n_earlier > 0 || cross_source_only {
-                    let skip = &mut scratch.skip;
-                    skip.clear();
-                    skip.resize(records.len() - i - 1, 0);
-                    for keys in &scratch.earlier_keys[..n_earlier] {
-                        let key = keys[i];
-                        if key != NULL {
-                            for (s, &other) in skip.iter_mut().zip(&keys[i + 1..]) {
-                                *s |= (other == key) as u8;
+            // `start..end` are a unit's records; its first `rows` are paired
+            // with everything after them up to `end`.
+            for &(start, end, rows) in spans.iter() {
+                for i in start..start + rows {
+                    let skip = if n_earlier > 0 || cross_source_only {
+                        skip.clear();
+                        skip.resize(end - i - 1, 0);
+                        for keys in &earlier_keys[..n_earlier] {
+                            let key = keys[i];
+                            if key != NULL {
+                                for (s, &other) in skip.iter_mut().zip(&keys[i + 1..end]) {
+                                    *s |= (other == key) as u8;
+                                }
                             }
                         }
-                    }
-                    if cross_source_only {
-                        let source = scratch.sources[i];
-                        for (s, &other) in skip.iter_mut().zip(&scratch.sources[i + 1..]) {
-                            *s |= (other == source) as u8;
+                        if cross_source_only {
+                            let source = sources[i];
+                            for (s, &other) in skip.iter_mut().zip(&sources[i + 1..end]) {
+                                *s |= (other == source) as u8;
+                            }
                         }
-                    }
-                    Some(&skip[..])
-                } else {
-                    None
-                };
-                visitor.visit_row(&mut state, &scratch.local, records, i, skip);
+                        Some(&skip[..])
+                    } else {
+                        None
+                    };
+                    visitor.visit_row(&mut state, local, records, i, end, skip);
+                }
             }
         }
         state

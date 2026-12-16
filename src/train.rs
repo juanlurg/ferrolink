@@ -180,13 +180,13 @@ impl PairVisitor<Gathered> for CountPatterns<'_> {
     }
 
     #[inline(always)]
-    fn visit_row(&self, state: &mut RowCounts, local: &Gathered, records: &[u32], i: usize, skip: Option<&[u8]>) {
+    fn visit_row(&self, state: &mut RowCounts, local: &Gathered, _: &[u32], i: usize, end: usize, skip: Option<&[u8]>) {
         // One sweep over the row per comparison builds up the patterns.
         state.row.clear();
-        state.row.resize(records.len() - i - 1, 0);
+        state.row.resize(end - i - 1, 0);
         for k in 0..self.cmp.len() {
             if self.active[k] {
-                self.cmp.add_levels_row(k, local, i, skip, &mut state.row);
+                self.cmp.add_levels_row(k, local, i, end, skip, &mut state.row);
             }
         }
         state.counts.add_all(&state.row, skip);

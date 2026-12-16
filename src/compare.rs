@@ -355,15 +355,15 @@ impl<'a> Comparer<'a> {
     }
 
     /// Adds `level * weight of comparison k in the pattern` to `patterns[t]`
-    /// for record `i` of a gathered block against record `i + 1 + t`, for
-    /// every record after `i`. Pairs flagged in `skip` may be left untouched.
+    /// for gathered record `i` against record `i + 1 + t`, for every record
+    /// after `i` and before `end`. Pairs flagged in `skip` may be left untouched.
     #[inline(always)]
-    pub fn add_levels_row(&self, k: usize, local: &Gathered, i: usize, skip: Option<&[u8]>, patterns: &mut [u64]) {
+    pub fn add_levels_row(&self, k: usize, local: &Gathered, i: usize, end: usize, skip: Option<&[u8]>, patterns: &mut [u64]) {
         let c = &self.comps[k];
         let mult = self.mults[k];
         let values = &local.values[k];
         let a = values[i];
-        let rest = &values[i + 1..];
+        let rest = &values[i + 1..end];
         let n = c.levels.len() as u64;
         let (on_null, on_else) = ((n + 1) * mult, n * mult);
         if a == NULL {
@@ -384,7 +384,7 @@ impl<'a> Comparer<'a> {
             }
             return;
         }
-        let signatures = self.signature_slot[k].map(|slot| &local.signatures[slot][i..]);
+        let signatures = self.signature_slot[k].map(|slot| &local.signatures[slot][i..end]);
         for (t, (p, &b)) in patterns.iter_mut().zip(rest).enumerate() {
             if b == a {
                 continue;
@@ -410,15 +410,16 @@ impl<'a> Comparer<'a> {
         }
     }
 
-    /// For record `i` of a gathered block against every record after it: adds
-    /// `same` to `sums[t]` where record `i + 1 + t` has the same value in the
-    /// column of comparison `k`, `distinct` where it has a different one, and
-    /// nothing where it has none. Record `i` itself must have a value.
+    /// For gathered record `i` against every record after it and before
+    /// `end`: adds `same` to `sums[t]` where record `i + 1 + t` has the same
+    /// value in the column of comparison `k`, `distinct` where it has a
+    /// different one, and nothing where it has none. Record `i` itself must
+    /// have a value.
     #[inline(always)]
-    pub fn add_weights_row(&self, k: usize, local: &Gathered, i: usize, same: f64, distinct: f64, sums: &mut [f64]) {
+    pub fn add_weights_row(&self, k: usize, local: &Gathered, i: usize, end: usize, same: f64, distinct: f64, sums: &mut [f64]) {
         let values = &local.values[k];
         let a = values[i];
-        for (s, &b) in sums.iter_mut().zip(&values[i + 1..]) {
+        for (s, &b) in sums.iter_mut().zip(&values[i + 1..end]) {
             *s += if b == a {
                 same
             } else if b == NULL {
@@ -797,8 +798,8 @@ mod tests {
                 let mut row = vec![0u64; candidates];
                 let mut row_skipping = vec![0u64; candidates];
                 for k in 0..fast.len() {
-                    fast.add_levels_row(k, &local, a as usize, None, &mut row);
-                    fast.add_levels_row(k, &local, a as usize, Some(&skip), &mut row_skipping);
+                    fast.add_levels_row(k, &local, a as usize, ds.n, None, &mut row);
+                    fast.add_levels_row(k, &local, a as usize, ds.n, Some(&skip), &mut row_skipping);
                 }
                 for t in 0..candidates {
                     let expected = fast.pattern(a, a + 1 + t as u32);
