@@ -533,6 +533,48 @@ impl<'a> Comparer<'a> {
         }
     }
 
+    /// Whether `rule_out_row` can do anything for comparison `k`: it has
+    /// signatures and every level can be ruled out by them.
+    pub fn can_rule_out(&self, k: usize) -> bool {
+        self.signature_slot[k].is_some() && self.comps[k].loosest.bounded && self.filter
+    }
+
+    /// For gathered record `i` against every record after it and before
+    /// `end`, looking only at pairs with `sums[t] >= cut`: where the two
+    /// values of comparison `k` differ and their signatures rule out every
+    /// level (so the pair is "else" there), adds `delta` to `sums[t]` and
+    /// sets `bit` in `known[t]`. Needs `can_rule_out(k)` and a value in
+    /// record `i`.
+    #[inline(always)]
+    pub fn rule_out_row(
+        &self,
+        k: usize,
+        local: &Gathered,
+        i: usize,
+        end: usize,
+        cut: f64,
+        delta: f64,
+        bit: u32,
+        sums: &mut [f64],
+        known: &mut [u32],
+    ) {
+        let c = &self.comps[k];
+        let Some(slot) = self.signature_slot[k] else { return };
+        let values = &local.values[k][i..end];
+        let signatures = &local.signatures[slot][i..end];
+        let (a, signature) = (values[0], &signatures[0]);
+        let candidates = values[1..].iter().zip(&signatures[1..]);
+        for ((sum, known), (&b, other)) in sums.iter_mut().zip(known.iter_mut()).zip(candidates) {
+            if *sum < cut || b == a || b == NULL {
+                continue;
+            }
+            if c.loosest.rules_out(&Bounds::new(signature, other)) {
+                *sum += delta;
+                *known |= bit;
+            }
+        }
+    }
+
     /// Whether every level of comparison `k` is `exact`.
     pub fn is_exact_only(&self, k: usize) -> bool {
         self.comps[k].exact_only

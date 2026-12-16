@@ -46,6 +46,9 @@ fn probability_to_weight(p: f64) -> f64 {
     }
 }
 
+/// Rows with fewer pairs than this skip the signature sweep of `score_row`.
+const SWEEP_MIN: usize = 8;
+
 /// Most comparisons a model can have for the lazy scoring path (it keeps the
 /// levels of a pair on the stack).
 const MAX_LAZY: usize = 32;
@@ -76,6 +79,8 @@ struct Scorer {
     /// numeric levels first (they are cheap to settle), then the ones that
     /// may need a string metric, most decisive first.
     open: Vec<usize>,
+    /// `sweepable[k]`: signatures can rule out every level of comparison `k`.
+    sweepable: Vec<bool>,
 }
 
 impl Scorer {
@@ -142,7 +147,8 @@ impl Scorer {
         open.sort_by(|&x, &y| {
             (cmp.is_cheap(y).cmp(&cmp.is_cheap(x))).then(swing(y).total_cmp(&swing(x))).then(x.cmp(&y))
         });
-        Scorer { prior, weights, tf, mults, cut, best_distinct, best_from, exact_only, open }
+        let sweepable = (0..weights.len()).map(|k| !exact_only[k] && cmp.can_rule_out(k)).collect();
+        Scorer { prior, weights, tf, mults, cut, best_distinct, best_from, exact_only, open, sweepable }
     }
 
     /// Returns `(match weight, pattern)` for records `i` and `j` of a gathered block.
@@ -172,9 +178,12 @@ impl Scorer {
     ///    weight from integer compares alone: the true weight where the
     ///    values are equal or missing, the best level still possible where
     ///    they differ.
-    /// 2. Pairs whose bound reaches the cut have their open comparisons
-    ///    resolved one by one, most decisive first, each only as far as needed
-    ///    to tell whether the pair can still make it.
+    /// 2. For pairs whose bound still reaches the cut, one more sweep per
+    ///    open comparison, most decisive first, lowers the bound wherever
+    ///    the signatures prove the values are too different for any level.
+    /// 3. The few pairs left have their remaining open comparisons resolved
+    ///    one by one, each only as far as needed to tell whether the pair can
+    ///    still make it.
     ///
     /// A pair that survives has every level resolved exactly and gets the
     /// same weight as `score` gives it.
@@ -207,6 +216,17 @@ impl Scorer {
             }
             cmp.add_weights_row(k, local, i, end, same, self.best_distinct[k], bounds);
         }
+        let known = &mut buf.known;
+        known.clear();
+        known.resize(candidates, 0);
+        for &k in &self.open {
+            // Short rows are quicker pair by pair.
+            if candidates >= SWEEP_MIN && self.sweepable[k] && cmp.local_value(k, local, i) != NULL {
+                let n = self.weights[k].len() - 2;
+                let delta = self.weights[k][n] - self.best_distinct[k];
+                cmp.rule_out_row(k, local, i, end, cut, delta, 1 << k, bounds, known);
+            }
+        }
         for t in 0..candidates {
             if skip.is_some_and(|s| s[t] != 0) {
                 continue;
@@ -217,7 +237,7 @@ impl Scorer {
                 continue;
             }
             let j = i + 1 + t;
-            let Some((weight, pattern)) = self.resolve(cut, bound, cmp, local, i, j) else { continue };
+            let Some((weight, pattern)) = self.resolve(cut, bound, buf.known[t], cmp, local, i, j) else { continue };
             if weight as f32 >= keep_weight {
                 buf.rows.push((records[i], records[j], weight as f32, pattern));
                 if buf.rows.len() >= 16_384 {
@@ -227,12 +247,26 @@ impl Scorer {
         }
     }
 
-    /// Second step of `score_row` for one pair: `bound` is the upper bound on
-    /// its weight from the first step.
+    /// Last step of `score_row` for one pair: `bound` is the upper bound on
+    /// its weight from the sweeps, and bit `k` of `known_else` is set where
+    /// they found comparison `k` to be "else".
     #[inline(always)]
-    fn resolve(&self, cut: f64, mut bound: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
+    fn resolve(
+        &self,
+        cut: f64,
+        mut bound: f64,
+        known_else: u32,
+        cmp: &Comparer,
+        local: &Gathered,
+        i: usize,
+        j: usize,
+    ) -> Option<(f64, u64)> {
         let mut levels = [0u8; MAX_LAZY];
         for &k in &self.open {
+            if known_else >> k & 1 != 0 {
+                levels[k] = self.weights[k].len() as u8 - 2;
+                continue;
+            }
             let (a, b) = cmp.local_values(k, local, i, j);
             if a == NULL || b == NULL || a == b {
                 continue;
@@ -291,7 +325,7 @@ impl Scorer {
         if bound < cut {
             return None;
         }
-        self.resolve(cut, bound, cmp, local, i, j)
+        self.resolve(cut, bound, 0, cmp, local, i, j)
     }
 }
 
@@ -305,6 +339,8 @@ struct Buffer {
     tx: mpsc::SyncSender<Vec<Scored>>,
     /// Upper bounds on the weights of the row being scored.
     bounds: Vec<f64>,
+    /// Per pair of the row: bit `k` set when comparison `k` is known to be "else".
+    known: Vec<u32>,
 }
 
 impl Buffer {
@@ -328,7 +364,7 @@ impl PairVisitor<Gathered> for ScorePairs<'_> {
     type State = Buffer;
 
     fn init(&self) -> Buffer {
-        Buffer { rows: Vec::new(), compared: 0, tx: self.tx.clone(), bounds: Vec::new() }
+        Buffer { rows: Vec::new(), compared: 0, tx: self.tx.clone(), bounds: Vec::new(), known: Vec::new() }
     }
 
     #[inline(always)]
@@ -634,7 +670,7 @@ mod tests {
                 let scorer = Scorer::new(&ds, &cmp, &model, keep);
                 let cut = scorer.cut.expect("finite model");
                 let (tx, rx) = mpsc::sync_channel(1024);
-                let mut buf = Buffer { rows: Vec::new(), compared: 0, tx, bounds: Vec::new() };
+                let mut buf = Buffer { rows: Vec::new(), compared: 0, tx, bounds: Vec::new(), known: Vec::new() };
                 let (mut kept, mut dropped_early) = (0u64, 0u64);
                 for i in 0..ds.n {
                     // Every third row also leaves some pairs out, as a scan does
