@@ -790,7 +790,10 @@ fn load_csv(
         }
         ids.push_str(id);
         for (interner, &idx) in interners.iter_mut().zip(&col_idx) {
-            rows.push(interner.intern(record.get(idx)));
+            // An empty field is missing even when values are kept as stored:
+            // CSV has no other way to write a null (and DuckDB reads it so).
+            let field = record.get(idx).filter(|v| !(interner.raw && v.is_empty()));
+            rows.push(interner.intern(field));
         }
     }
     Ok(())
@@ -904,5 +907,42 @@ mod tests {
         // Both ways of reading a text column were exercised.
         assert!(DICTIONARY_BATCHES.load(Ordering::Relaxed) > 0);
         assert!(TEXT_BATCHES.load(Ordering::Relaxed) > 0);
+    }
+
+    /// CSV has no way to tell an empty string from a null, so an empty field
+    /// is missing with and without `raw`; everything else is kept as written
+    /// with `raw` and trimmed without it.
+    #[test]
+    fn csv_empty_fields_are_null_even_when_raw() {
+        let path = std::env::temp_dir().join(format!("ferrolink_csv_raw_test_{}.csv", std::process::id()));
+        std::fs::write(&path, "unique_id,name,city\n1,Ann,\n2, Ann ,\"\"\n3,\"  \",York\n4,,York \n5,ann,\" \"\n").unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let columns = ["name".to_string(), "city".to_string()];
+        let value = |ds: &Dataset, record: usize, col: usize| -> Option<String> {
+            let id = ds.rows[record * 2 + col];
+            (id != NULL).then(|| ds.columns[col].values.get(id).to_string())
+        };
+        let some = |v: &str| Some(v.to_string());
+
+        let raw = load(&[path_str.clone()], &[path_str.clone()], "unique_id", &columns, false, true).unwrap();
+        assert!(raw.raw);
+        let names: Vec<_> = (0..5).map(|r| value(&raw, r, 0)).collect();
+        assert_eq!(names, [some("Ann"), some(" Ann "), some("  "), None, some("ann")]);
+        let cities: Vec<_> = (0..5).map(|r| value(&raw, r, 1)).collect();
+        assert_eq!(cities, [None, None, some("York"), some("York "), some(" ")]);
+        assert_eq!(raw.columns[0].non_null, 4);
+        assert_eq!(raw.columns[1].non_null, 3);
+
+        let raw_lower = load(&[path_str.clone()], &[path_str.clone()], "unique_id", &columns, true, true).unwrap();
+        assert_eq!(value(&raw_lower, 1, 0), some(" ann "));
+        assert_eq!(value(&raw_lower, 3, 0), None);
+
+        let trimmed = load(&[path_str.clone()], &[path_str], "unique_id", &columns, false, false).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(!trimmed.raw);
+        let names: Vec<_> = (0..5).map(|r| value(&trimmed, r, 0)).collect();
+        assert_eq!(names, [some("Ann"), some("Ann"), None, None, some("ann")]);
+        let cities: Vec<_> = (0..5).map(|r| value(&trimmed, r, 1)).collect();
+        assert_eq!(cities, [None, None, some("York"), some("York"), None]);
     }
 }
