@@ -62,11 +62,11 @@ impl BlockIndex {
                         .iter()
                         .map(|v| {
                             let mut bounds = v.char_indices().map(|(b, _)| b).chain([v.len()]);
-                            let Some(from) = bounds.nth(start) else { return NULL };
-                            if from == v.len() {
+                            let from = bounds.nth(start).unwrap_or(v.len());
+                            if from == v.len() && !ds.raw {
                                 return NULL;
                             }
-                            let to = bounds.nth(len - 1).unwrap_or(v.len());
+                            let to = if from == v.len() { from } else { bounds.nth(len - 1).unwrap_or(v.len()) };
                             let next = seen.len() as u32;
                             *seen.entry(&v[from..to]).or_insert(next)
                         })

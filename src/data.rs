@@ -94,6 +94,9 @@ pub struct Dataset {
     pub columns: Vec<Column>,
     /// Value ids, row-major: `rows[record * columns.len() + column]`.
     pub rows: Vec<u32>,
+    /// Values were loaded as stored (`raw_values`): SQL semantics apply, so
+    /// a substring past the end of a value is an empty string, not missing.
+    pub raw: bool,
 }
 
 impl Dataset {
@@ -122,7 +125,7 @@ impl Dataset {
 
     /// A dataset from in-memory rows; `sources[i]` is the source of row `i`.
     pub fn from_table(names: &[&str], table: &[Vec<Option<String>>], sources: &[u8]) -> Dataset {
-        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false)).collect();
+        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false, false)).collect();
         for row in table {
             for (interner, value) in interners.iter_mut().zip(row) {
                 interner.push(value.as_deref());
@@ -149,6 +152,7 @@ impl Dataset {
                 })
                 .collect(),
             rows,
+            raw: false,
         }
     }
 }
@@ -294,7 +298,7 @@ pub fn load(
         })
         .collect();
 
-    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows })
+    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows, raw })
 }
 
 fn load_parquet(
