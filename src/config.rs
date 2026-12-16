@@ -121,6 +121,19 @@ pub struct Comparison {
     /// typo'd value cannot produce an enormous weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tf_minimum_u_value: Option<f64>,
+    /// Scales the term-frequency adjustment (Splink's `tf_adjustment_weight`);
+    /// 1 when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tf_adjustment_weight: Option<f64>,
+    /// Read dates for `days_within` the way DuckDB's
+    /// `try_strptime(value, '%Y-%m-%d')` does: the whole value must be a real
+    /// calendar date (surrounding whitespace and unpadded month/day allowed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_dates: bool,
+    /// With `strict_dates`: a value that is not a date counts as missing for
+    /// this comparison (Splink's `invalid_dates_as_null`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invalid_dates_as_null: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +191,10 @@ pub struct Settings {
     /// Lowercase every value on load.
     #[serde(default)]
     pub lowercase: bool,
+    /// Compare values exactly as stored: no trimming, and an empty string is
+    /// a value rather than a missing one (what Splink/DuckDB do).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_values: bool,
     pub blocking_rules: Vec<BlockingRule>,
     pub comparisons: Vec<Comparison>,
     /// Skip blocks with more records than this (they are usually junk values
@@ -232,6 +249,15 @@ impl Settings {
             }
             if c.levels.len() > 250 {
                 bail!("comparison on {:?} has too many levels", c.column);
+            }
+            if c.strict_dates && c.levels.iter().any(|l| matches!(l, Level::AbsDiff(_))) {
+                bail!("comparison on {:?}: strict_dates cannot be combined with abs_diff", c.column);
+            }
+            if c.invalid_dates_as_null && !c.strict_dates {
+                bail!("comparison on {:?}: invalid_dates_as_null needs strict_dates", c.column);
+            }
+            if c.tf_adjustment_weight.is_some_and(|w| !w.is_finite()) {
+                bail!("comparison on {:?}: tf_adjustment_weight must be a number", c.column);
             }
             if c.term_frequency && c.levels[0] != Level::Exact {
                 bail!("comparison on {:?}: term_frequency needs `exact` as the first level", c.column);
@@ -307,7 +333,22 @@ pub struct Model {
 impl Model {
     pub fn from_path(path: &str) -> Result<Model> {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-        let model: Model = serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
+        let value: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("parsing {path}"))?;
+        if crate::splink::is_splink(&value) {
+            // A Splink saved model is accepted wherever a ferrolink model is.
+            let imported = crate::splink::import(&value, crate::splink::Missing::Error).with_context(|| format!("importing Splink model {path}"))?;
+            for note in &imported.notes {
+                crate::log!("note: {note}");
+            }
+            return imported.model.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{path}: the Splink model is not fully trained (m/u probabilities or the prior are missing: {}); \
+                     convert it with `ferrolink import-splink --missing unobserved|defaults` to choose how to fill them",
+                    imported.notes.join("; ")
+                )
+            });
+        }
+        let model: Model = serde_json::from_value(value).with_context(|| format!("parsing {path}"))?;
         model.settings.validate()?;
         if model.comparisons.len() != model.settings.comparisons.len() {
             bail!("{path}: parameters do not match the settings (comparison count differs)");

@@ -156,6 +156,8 @@ struct Compiled {
     /// Numeric reading of each distinct value (NaN when it does not parse);
     /// empty unless a level needs it.
     numeric: Vec<f64>,
+    /// Per distinct value: counts as missing for this comparison. Empty when unused.
+    invalid: Vec<bool>,
     text: Text,
     /// One per distinct value; empty when `text` is `Unused` or `Wide`.
     signatures: Vec<Signature>,
@@ -163,6 +165,16 @@ struct Compiled {
     exact_only: bool,
     /// What a pair's bounds must allow for any level to be possible at all.
     loosest: Loosest,
+}
+
+impl Compiled {
+    /// `id`, or `NULL` when that value counts as missing for this comparison.
+    /// Every path that compares in bulk reads its values through this, so a
+    /// value that is not a date is treated exactly like an absent one.
+    #[inline(always)]
+    fn present(&self, id: u32) -> u32 {
+        if id != NULL && !self.invalid.is_empty() && self.invalid[id as usize] { NULL } else { id }
+    }
 }
 
 /// The most lenient threshold of each kind among a comparison's levels. A
@@ -226,7 +238,8 @@ pub struct Comparer<'a> {
 /// one sweep per comparison.
 #[derive(Default)]
 pub struct Gathered {
-    /// `values[k][i]`: value id of record `i` in the column of comparison `k`.
+    /// `values[k][i]`: value id of record `i` in the column of comparison `k`;
+    /// `NULL` also for a value that counts as missing for that comparison.
     values: Vec<Vec<u32>>,
     /// `signatures[slot][i]` for the comparisons that have signatures.
     signatures: Vec<Vec<Signature>>,
@@ -252,7 +265,11 @@ impl Gather for Comparer<'_> {
         let rows = &self.ds.rows[..];
         for (values, c) in local.values.iter_mut().zip(&self.comps) {
             let col = c.col;
-            values.extend(records.iter().map(|&r| rows[r as usize * stride + col]));
+            if c.invalid.is_empty() {
+                values.extend(records.iter().map(|&r| rows[r as usize * stride + col]));
+            } else {
+                values.extend(records.iter().map(|&r| c.present(rows[r as usize * stride + col])));
+            }
         }
         for (k, c) in self.comps.iter().enumerate() {
             if let Some(slot) = self.signature_slot[k] {
@@ -285,6 +302,39 @@ fn parse_days(s: &str) -> f64 {
     (era * 146_097 + doe - 719_468) as f64
 }
 
+/// Days since 1970-01-01 for a value DuckDB's `try_strptime(v, '%Y-%m-%d')`
+/// accepts, NaN otherwise: optional ASCII whitespace around
+/// `Y{1,4}-M{1,2}-D{1,2}` naming a real (proleptic Gregorian) date.
+pub fn parse_days_strict(s: &str) -> f64 {
+    let s = s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
+    let mut parts = s.split('-');
+    let (Some(y), Some(m), Some(d), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return f64::NAN;
+    };
+    let field = |t: &str, max_len: usize| -> Option<i64> {
+        (!t.is_empty() && t.len() <= max_len && t.bytes().all(|b| b.is_ascii_digit())).then(|| t.parse().ok()).flatten()
+    };
+    let (Some(y), Some(m), Some(d)) = (field(y, 4), field(m, 2), field(d, 2)) else {
+        return f64::NAN;
+    };
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_len = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + leap as i64,
+        _ => return f64::NAN,
+    };
+    if d < 1 || d > month_len {
+        return f64::NAN;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) as f64
+}
+
 impl<'a> Comparer<'a> {
     pub fn new(ds: &'a Dataset, settings: &Settings) -> Result<Comparer<'a>> {
         let mut comps = Vec::new();
@@ -296,7 +346,9 @@ impl<'a> Comparer<'a> {
                 bail!("comparison on {:?} mixes abs_diff and days_within", c.column);
             }
             let values = &ds.columns[col].values;
-            let numeric = if wants_date {
+            let numeric: Vec<f64> = if c.strict_dates {
+                values.iter().map(parse_days_strict).collect()
+            } else if wants_date {
                 values.iter().map(parse_days).collect()
             } else if wants_number {
                 values.iter().map(|v| v.parse::<f64>().unwrap_or(f64::NAN)).collect()
@@ -334,6 +386,7 @@ impl<'a> Comparer<'a> {
                 col,
                 levels: c.levels.clone(),
                 lev_max: lev_max.max().unwrap_or(0),
+                invalid: if c.invalid_dates_as_null { numeric.iter().map(|x| x.is_nan()).collect() } else { Vec::new() },
                 numeric,
                 text,
                 signatures,
@@ -377,7 +430,7 @@ impl<'a> Comparer<'a> {
     #[inline(always)]
     pub fn level(&self, k: usize, row_a: &[u32], row_b: &[u32]) -> u8 {
         let c = &self.comps[k];
-        let (a, b) = (row_a[c.col], row_b[c.col]);
+        let (a, b) = (c.present(row_a[c.col]), c.present(row_b[c.col]));
         self.level_of(c, a, b, || {
             if c.signatures.is_empty() {
                 Bounds::NONE
@@ -454,12 +507,18 @@ impl<'a> Comparer<'a> {
         }
     }
 
-    /// Value ids of `records` in the column of comparison `k`, appended to `out`.
+    /// Value ids of `records` in the column of comparison `k`, appended to
+    /// `out`; `NULL` also for a value that counts as missing for the comparison.
     pub fn gather_values(&self, k: usize, records: &[u32], out: &mut Vec<u32>) {
         let stride = self.ds.columns.len();
         let rows = &self.ds.rows[..];
-        let col = self.comps[k].col;
-        out.extend(records.iter().map(|&r| rows[r as usize * stride + col]));
+        let c = &self.comps[k];
+        let col = c.col;
+        if c.invalid.is_empty() {
+            out.extend(records.iter().map(|&r| rows[r as usize * stride + col]));
+        } else {
+            out.extend(records.iter().map(|&r| c.present(rows[r as usize * stride + col])));
+        }
     }
 
     /// Adds `level * weight of comparison k in the pattern` to `patterns[t]`
@@ -585,6 +644,8 @@ impl<'a> Comparer<'a> {
     #[inline(always)]
     fn level_of(&self, c: &Compiled, a: u32, b: u32, bounds: impl FnOnce() -> Bounds) -> u8 {
         let n = c.levels.len() as u8;
+        // Values that count as missing for the comparison arrive as `NULL`
+        // (see `Compiled::present`).
         if a == NULL || b == NULL {
             return n + 1;
         }
@@ -986,5 +1047,115 @@ mod tests {
         assert_eq!(parse_days("2024-02-29 10:00:00"), 19782.0);
         assert!(parse_days("12/01/1990").is_nan());
         assert!(parse_days("1990-13-01").is_nan());
+        assert_eq!(parse_days_strict("2000-03-01"), 11017.0);
+        assert_eq!(parse_days_strict(" 2000-3-1\t"), 11017.0);
+        assert_eq!(parse_days_strict("0-1-1"), -719528.0);
+        for bad in ["2021-02-29", "2020-02-05x", "2020-02-05T00:00:00", "02020-01-01", "2020-001-01", "+2020-01-01", "2020-01", ""] {
+            assert!(parse_days_strict(bad).is_nan(), "{bad}");
+        }
+    }
+
+    /// Strict dates: a value that is not a real date is missing (with
+    /// `invalid_dates_as_null`) or within no number of days of anything
+    /// (without). Every path must agree with the obvious reading of the two
+    /// strings: per pair, gathered, a row at a time and a list of pairs.
+    #[test]
+    fn strict_dates_agree_on_every_path() {
+        let pool = [
+            "1990-01-01", "1990-01-20", "1990-1-20", "1990-02-30", "1990-03-01x", "nope", "1991-01-01",
+            "1990-01-01T00:00:00", "2000-02-29", "2000-03-01", "1990-01-02", "19900101", "1990-01-01 10:00:00",
+        ];
+        let mut seed = 5u64;
+        let mut next = move |n: u64| {
+            seed = crate::blocking::mix64(seed);
+            seed % n
+        };
+        let table: Vec<Vec<Option<String>>> =
+            (0..300).map(|_| vec![(next(8) != 0).then(|| pool[next(pool.len() as u64) as usize].to_string())]).collect();
+        let ds = Dataset::from_table(&["d"], &table, &vec![0; table.len()]);
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "blocking_rules": [["d"]],
+            "comparisons": [
+                {"column": "d", "strict_dates": true, "invalid_dates_as_null": true, "levels": ["exact", {"days_within": 1}, {"days_within": 40}]},
+                {"column": "d", "strict_dates": true, "levels": ["exact", {"days_within": 1}, {"days_within": 40}]},
+                {"column": "d", "strict_dates": true, "invalid_dates_as_null": true, "levels": [{"levenshtein": 1}, {"days_within": 40}]},
+                {"column": "d", "strict_dates": true, "invalid_dates_as_null": true, "levels": ["exact"]},
+                {"column": "d", "levels": ["exact", {"days_within": 40}]},
+            ],
+        }))
+        .unwrap();
+        let cmp = Comparer::new(&ds, &settings).unwrap();
+        let expected = |k: usize, a: u32, b: u32| -> u8 {
+            let c = &settings.comparisons[k];
+            let n = c.levels.len() as u8;
+            let (Some(x), Some(y)) = (&table[a as usize][0], &table[b as usize][0]) else { return n + 1 };
+            let days = |v: &str| if c.strict_dates { parse_days_strict(v) } else { parse_days(v) };
+            let (dx, dy) = (days(x), days(y));
+            if c.invalid_dates_as_null && (dx.is_nan() || dy.is_nan()) {
+                return n + 1;
+            }
+            if x == y {
+                return 0;
+            }
+            for (i, level) in c.levels.iter().enumerate() {
+                let hit = match *level {
+                    Level::Exact => false,
+                    Level::DaysWithin(max) => (dx - dy).abs() <= max,
+                    Level::Levenshtein(max) => metrics::levenshtein_bounded_str(x, y, 1000) <= max,
+                    _ => unreachable!(),
+                };
+                if hit {
+                    return i as u8;
+                }
+            }
+            n
+        };
+        let everyone: Vec<u32> = (0..ds.n as u32).collect();
+        let mut local = Gathered::default();
+        cmp.gather(&everyone, &mut local);
+        // [missing because invalid, same invalid value on both sides, within days]
+        let mut seen = [0u32; 3];
+        for a in 0..ds.n as u32 {
+            let candidates = ds.n - a as usize - 1;
+            let skip: Vec<u8> = (0..candidates).map(|t| (crate::blocking::mix64(a as u64 * 977 + t as u64) % 3 == 0) as u8).collect();
+            let mut row = vec![0u64; candidates];
+            let mut row_skipping = vec![0u64; candidates];
+            for k in 0..cmp.len() {
+                cmp.add_levels_row(k, &local, a as usize, ds.n, None, &mut row);
+                cmp.add_levels_row(k, &local, a as usize, ds.n, Some(&skip), &mut row_skipping);
+            }
+            for b in a + 1..ds.n as u32 {
+                let mut pattern = 0u64;
+                for k in 0..cmp.len() {
+                    let want = expected(k, a, b);
+                    assert_eq!(cmp.level(k, ds.row(a), ds.row(b)), want, "comparison {k}: {:?} vs {:?}", table[a as usize][0], table[b as usize][0]);
+                    assert_eq!(cmp.level_local(k, &local, a as usize, b as usize), want);
+                    pattern += want as u64 * cmp.mults[k];
+                    if k == 0 {
+                        let both = table[a as usize][0].is_some() && table[b as usize][0].is_some();
+                        let n = settings.comparisons[0].levels.len() as u8;
+                        seen[0] += (both && want == n + 1) as u32;
+                        seen[1] += (both && want == n + 1 && table[a as usize][0] == table[b as usize][0]) as u32;
+                        seen[2] += (want == 1 || want == 2) as u32;
+                    }
+                }
+                let t = (b - a - 1) as usize;
+                assert_eq!(cmp.pattern(a, b), pattern);
+                assert_eq!(row[t], pattern);
+                assert!(skip[t] != 0 || row_skipping[t] == pattern);
+            }
+        }
+        assert!(seen.iter().all(|&c| c > 100), "{seen:?}");
+        let listed: Vec<u32> = (0..4000).map(|_| next(ds.n as u64) as u32).collect();
+        let mut patterns = vec![0u64; listed.len() / 2];
+        for k in 0..cmp.len() {
+            let mut values = Vec::new();
+            cmp.gather_values(k, &listed, &mut values);
+            cmp.add_levels_pairs(k, &values, &mut patterns);
+        }
+        for (pair, &pattern) in listed.chunks_exact(2).zip(&patterns) {
+            let want: u64 = (0..cmp.len()).map(|k| expected(k, pair[0], pair[1]) as u64 * cmp.mults[k]).sum();
+            assert_eq!(pattern, want);
+        }
     }
 }

@@ -61,7 +61,7 @@ struct Scorer {
     /// `weights[k][level]`; the null level weighs nothing.
     weights: Vec<Vec<f64>>,
     /// `tf[k][value id]`: extra weight for an exact match on that value.
-    tf: Vec<Option<Vec<f32>>>,
+    tf: Vec<Option<Vec<f64>>>,
     mults: Vec<u64>,
     /// Pairs whose weight cannot reach this are dropped without finishing
     /// their comparisons. Sits a little below the weight the caller keeps
@@ -85,9 +85,9 @@ struct Scorer {
 }
 
 impl Scorer {
-    fn new(ds: &Dataset, cmp: &Comparer, model: &Model, keep_weight: f32) -> Scorer {
+    fn new(ds: &Dataset, cmp: &Comparer, model: &Model, keep_weight: f64) -> Scorer {
         let mut weights: Vec<Vec<f64>> = Vec::new();
-        let mut tf: Vec<Option<Vec<f32>>> = Vec::new();
+        let mut tf: Vec<Option<Vec<f64>>> = Vec::new();
         let mut mults = Vec::new();
         let mut mult = 1u64;
         for (k, (params, cfg)) in model.comparisons.iter().zip(&model.settings.comparisons).enumerate() {
@@ -103,11 +103,12 @@ impl Scorer {
                 let col = &ds.columns[cmp.column(k)];
                 let u_exact = params.levels[0].u;
                 let floor = cfg.tf_minimum_u_value.unwrap_or(0.0);
+                let scale = cfg.tf_adjustment_weight.unwrap_or(1.0);
                 col.counts
                     .iter()
                     .map(|&c| {
                         let freq = (c as f64 / col.non_null as f64).max(floor);
-                        (u_exact / freq).log2() as f32
+                        scale * (u_exact / freq).log2()
                     })
                     .collect()
             }));
@@ -117,11 +118,10 @@ impl Scorer {
         // Lazy scoring needs finite numbers to reason about bounds.
         let finite = prior.is_finite()
             && weights.iter().flatten().all(|w: &f64| w.is_finite())
-            && tf.iter().flatten().flatten().all(|t: &f32| t.is_finite())
+            && tf.iter().flatten().flatten().all(|t: &f64| t.is_finite())
             && keep_weight.is_finite()
             && weights.len() <= MAX_LAZY;
-        let keep = keep_weight as f64;
-        let cut = finite.then(|| keep - (1e-3 + keep.abs() * 1e-5));
+        let cut = finite.then(|| keep_weight - (1e-3 + keep_weight.abs() * 1e-5));
 
         let mut best_from: Vec<Vec<f64>> = Vec::new();
         let mut best_distinct: Vec<f64> = Vec::new();
@@ -163,7 +163,7 @@ impl Scorer {
             pattern += level as u64 * self.mults[k];
             if level == 0 {
                 if let Some(tf) = &self.tf[k] {
-                    weight += tf[cmp.local_value(k, local, i) as usize] as f64;
+                    weight += tf[cmp.local_value(k, local, i) as usize];
                 }
             }
         }
@@ -192,7 +192,7 @@ impl Scorer {
     fn score_row(
         &self,
         cut: f64,
-        keep_weight: f32,
+        keep_weight: f64,
         cmp: &Comparer,
         local: &Gathered,
         records: &[u32],
@@ -213,7 +213,7 @@ impl Scorer {
             }
             let mut same = self.weights[k][0];
             if let Some(tf) = &self.tf[k] {
-                same += tf[a as usize] as f64;
+                same += tf[a as usize];
             }
             cmp.add_weights_row(k, local, i, end, same, self.best_distinct[k], bounds);
         }
@@ -239,8 +239,8 @@ impl Scorer {
             }
             let j = i + 1 + t;
             let Some((weight, pattern)) = self.resolve(cut, bound, buf.known[t], cmp, local, i, j) else { continue };
-            if weight as f32 >= keep_weight {
-                buf.rows.push((records[i], records[j], weight as f32, pattern));
+            if weight >= keep_weight {
+                buf.rows.push((records[i], records[j], weight, pattern));
                 if buf.rows.len() >= 16_384 {
                     buf.flush();
                 }
@@ -300,7 +300,7 @@ impl Scorer {
             pattern += level as u64 * self.mults[k];
             if level == 0 {
                 if let Some(tf) = &self.tf[k] {
-                    weight += tf[a as usize] as f64;
+                    weight += tf[a as usize];
                 }
             }
         }
@@ -318,7 +318,7 @@ impl Scorer {
                 continue;
             }
             bound += if a == b {
-                self.weights[k][0] + self.tf[k].as_ref().map_or(0.0, |tf| tf[a as usize] as f64)
+                self.weights[k][0] + self.tf[k].as_ref().map_or(0.0, |tf| tf[a as usize])
             } else {
                 self.best_distinct[k]
             };
@@ -331,7 +331,7 @@ impl Scorer {
 }
 
 /// One kept pair: record indices, match weight, comparison pattern.
-type Scored = (u32, u32, f32, u64);
+type Scored = (u32, u32, f64, u64);
 
 /// Per-task buffer of kept pairs, flushed to the writer in chunks.
 struct Buffer {
@@ -357,7 +357,7 @@ impl Buffer {
 struct ScorePairs<'a> {
     cmp: &'a Comparer<'a>,
     scorer: &'a Scorer,
-    keep_weight: f32,
+    keep_weight: f64,
     tx: &'a mpsc::SyncSender<Vec<Scored>>,
 }
 
@@ -379,8 +379,8 @@ impl PairVisitor<Gathered> for ScorePairs<'_> {
             }
             buf.compared += 1;
             let (weight, pattern) = self.scorer.score(self.cmp, local, i, j);
-            if weight as f32 >= self.keep_weight {
-                buf.rows.push((records[i], records[j], weight as f32, pattern));
+            if weight >= self.keep_weight {
+                buf.rows.push((records[i], records[j], weight, pattern));
                 if buf.rows.len() >= 16_384 {
                     buf.flush();
                 }
@@ -433,8 +433,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     let settings = &model.settings;
     let cmp = cache.comparer(settings)?;
     let cmp = &*cmp;
-    let write_weight = probability_to_weight(opts.threshold) as f32;
-    let cluster_weight = probability_to_weight(opts.cluster_threshold) as f32;
+    let write_weight = probability_to_weight(opts.threshold);
+    let cluster_weight = probability_to_weight(opts.cluster_threshold);
     // Workers pass on every pair the writer or the clustering needs.
     let keep_weight = match (&opts.output, &opts.clusters) {
         (Some(_), Some(_)) => write_weight.min(cluster_weight),
@@ -530,9 +530,9 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         }))));
                     }
                 }
-                columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2 as f64))));
+                columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))));
                 columns.push(Arc::new(Float64Array::from_iter_values(
-                    rows.iter().map(|r| 1.0 / (1.0 + (-(r.2 as f64)).exp2())),
+                    rows.iter().map(|r| 1.0 / (1.0 + (-r.2).exp2())),
                 )));
                 if opts.gammas {
                     let mut gammas: Vec<Vec<i8>> = vec![Vec::with_capacity(rows.len()); cmp_ref.len()];
@@ -655,22 +655,33 @@ mod tests {
         let word = |next: &mut dyn FnMut(u64) -> u64| -> Option<String> {
             (next(7) != 0).then(|| (0..1 + next(6)).map(|_| alphabet[next(7) as usize]).collect())
         };
-        let names = ["a", "b", "c", "d"];
+        let names = ["a", "b", "c", "d", "e"];
+        // Dates and things that are not dates, for a comparison that reads
+        // the latter as missing.
+        let dates = ["1990-01-01", "1990-01-20", "1990-02-30", "nope", "1990-03-01", "1990-1-1", "1991-01-01x"];
         let table: Vec<Vec<Option<String>>> = (0..260)
             .map(|_| {
                 let w = word(&mut next);
                 // Columns share values so exact agreement is common.
-                vec![w.clone(), if next(2) == 0 { w.clone() } else { word(&mut next) }, word(&mut next), Some(format!("{}", next(40)))]
+                vec![
+                    w.clone(),
+                    if next(2) == 0 { w.clone() } else { word(&mut next) },
+                    word(&mut next),
+                    Some(format!("{}", next(40))),
+                    (next(9) != 0).then(|| dates[next(dates.len() as u64) as usize].to_string()),
+                ]
             })
             .collect();
         let ds = Dataset::from_table(&names, &table, &vec![0; table.len()]);
         let settings: Settings = serde_json::from_value(serde_json::json!({
             "blocking_rules": [["a"]],
             "comparisons": [
-                {"column": "a", "term_frequency": true, "levels": ["exact", {"jaro_winkler": 0.9}, {"jaro_winkler": 0.7}]},
+                {"column": "a", "term_frequency": true, "tf_adjustment_weight": -1.5, "levels": ["exact", {"jaro_winkler": 0.9}, {"jaro_winkler": 0.7}]},
                 {"column": "b", "levels": [{"levenshtein": 1}, {"levenshtein": 2}, {"jaro": 0.6}]},
                 {"column": "c", "term_frequency": true, "levels": ["exact", {"damerau_levenshtein": 1}, {"levenshtein": 3}]},
                 {"column": "d", "levels": ["exact", {"abs_diff": 3.0}]},
+                {"column": "e", "strict_dates": true, "invalid_dates_as_null": true, "term_frequency": true, "tf_adjustment_weight": 0.5,
+                 "levels": ["exact", {"days_within": 30}]},
             ],
         }))
         .unwrap();
@@ -701,7 +712,7 @@ mod tests {
                 comparisons,
                 settings: settings.clone(),
             };
-            for keep in [-30.0f32, -8.0, -2.5, 0.0, 3.17, 9.0, 25.0] {
+            for keep in [-30.0f64, -8.0, -2.5, 0.0, 3.17, 9.0, 25.0] {
                 let scorer = Scorer::new(&ds, &cmp, &model, keep);
                 let cut = scorer.cut.expect("finite model");
                 let (tx, rx) = mpsc::sync_channel(1024);
@@ -726,8 +737,8 @@ mod tests {
                         compared += 1;
                         let (weight, pattern) = scorer.score(&cmp, &local, i, j);
                         let lazy = scorer.score_lazy(cut, &cmp, &local, i, j);
-                        if weight as f32 >= keep {
-                            expected.push((i as u32, j as u32, weight as f32, pattern));
+                        if weight >= keep {
+                            expected.push((i as u32, j as u32, weight, pattern));
                             let (lazy_weight, lazy_pattern) = lazy.expect("a kept pair was dropped");
                             assert_eq!(lazy_weight.to_bits(), weight.to_bits());
                             assert_eq!(lazy_pattern, pattern);
@@ -771,6 +782,6 @@ mod tests {
         };
         assert!(Scorer::new(&ds, &cmp, &model(0.9), 0.0).cut.is_some());
         assert!(Scorer::new(&ds, &cmp, &model(0.0), 0.0).cut.is_none());
-        assert!(Scorer::new(&ds, &cmp, &model(0.9), f32::NEG_INFINITY).cut.is_none());
+        assert!(Scorer::new(&ds, &cmp, &model(0.9), f64::NEG_INFINITY).cut.is_none());
     }
 }

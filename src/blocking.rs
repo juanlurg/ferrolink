@@ -104,11 +104,11 @@ impl BlockIndex {
                         .iter()
                         .map(|v| {
                             let mut bounds = v.char_indices().map(|(b, _)| b).chain([v.len()]);
-                            let Some(from) = bounds.nth(start) else { return NULL };
-                            if from == v.len() {
+                            let from = bounds.nth(start).unwrap_or(v.len());
+                            if from == v.len() && !ds.raw {
                                 return NULL;
                             }
-                            let to = bounds.nth(len - 1).unwrap_or(v.len());
+                            let to = if from == v.len() { from } else { bounds.nth(len - 1).unwrap_or(v.len()) };
                             let next = seen.len() as u32;
                             *seen.entry(&v[from..to]).or_insert(next)
                         })
@@ -864,5 +864,45 @@ mod tests {
         assert_eq!(all, index.stats(None).pairs);
         let sampled = count(Some((0.25, 5)));
         assert!((sampled as f64 / all as f64 - 0.25).abs() < 0.08, "{sampled} of {all}");
+    }
+
+    /// With values kept as stored (`raw`), a substring that starts past the
+    /// end of a value is an empty string and such records block together, as
+    /// in SQL; otherwise it is missing. Both ways of building an index
+    /// (one key part, several packed parts) must agree.
+    #[test]
+    fn raw_substring_past_the_end_is_a_key() {
+        let names = ["a", "b"];
+        let a = [Some("abcd"), Some("ab"), Some("x"), Some("abzz"), Some("ab"), Some("q"), None, Some("yycd")];
+        let table: Vec<Vec<Option<String>>> = a.iter().map(|v| vec![v.map(str::to_string), Some("k".to_string())]).collect();
+        let substr = || KeyPart::Expr { column: "a".into(), prefix: None, substr: Some((2, 2)) };
+        let rules: [BlockingRule; 2] = [vec![substr()], vec![KeyPart::Column("b".into()), substr()]];
+        for raw in [false, true] {
+            let mut ds = Dataset::from_table(&names, &table, &vec![0; table.len()]);
+            ds.raw = raw;
+            for rule in &rules {
+                for max_bits in [63, 8] {
+                    let index = BlockIndex::build_within(&ds, rule, max_bits).unwrap();
+                    let scan = PairScan { ds: &ds, index: &index, earlier: &[], link_type: LinkType::DedupeOnly, max_block: None, sample: None };
+                    let mut pairs = scan
+                        .fold(
+                            &NoGather,
+                            Vec::new,
+                            |v, _, _, _, a, b| v.push((a.min(b), a.max(b))),
+                            |mut x, y| {
+                                x.extend(y);
+                                x
+                            },
+                        )
+                        .unwrap_or_default();
+                    pairs.sort_unstable();
+                    // "cd" is shared by records 0 and 7 either way; the values
+                    // of two characters or fewer share '' only when raw.
+                    let expected: Vec<(u32, u32)> =
+                        if raw { vec![(0, 7), (1, 2), (1, 4), (1, 5), (2, 4), (2, 5), (4, 5)] } else { vec![(0, 7)] };
+                    assert_eq!(pairs, expected, "raw {raw}, rule {rule:?}, {max_bits} bits");
+                }
+            }
+        }
     }
 }

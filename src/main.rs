@@ -9,6 +9,7 @@ mod metrics;
 mod predict;
 mod remote;
 mod sink;
+mod splink;
 mod timing;
 mod train;
 
@@ -112,6 +113,38 @@ enum Command {
         #[arg(long, short)]
         model: Option<String>,
     },
+    /// Convert a Splink settings / saved-model JSON into a ferrolink model
+    /// (or, when it carries no trained parameters, into ferrolink settings).
+    ImportSplink {
+        /// Splink JSON from `linker.misc.save_model_to_json()` or a settings dict.
+        #[arg(long, short)]
+        model: String,
+        /// ferrolink model (or settings) JSON to write.
+        #[arg(long, short)]
+        output: String,
+        /// Write settings only, dropping any m/u probabilities.
+        #[arg(long)]
+        settings_only: bool,
+        /// How to fill m/u probabilities the JSON lacks (levels Splink never
+        /// observed in training): `unobserved` = 1e-6 as in the Splink session
+        /// that trained the model, `defaults` = Splink's untrained defaults as
+        /// in a Linker rebuilt from the JSON.
+        #[arg(long, value_enum, default_value = "error")]
+        missing: splink::Missing,
+    },
+    /// Convert a ferrolink model into Splink settings JSON (DuckDB dialect).
+    ExportSplink {
+        /// ferrolink model from `train`.
+        #[arg(long, short)]
+        model: String,
+        /// Splink settings JSON to write.
+        #[arg(long, short)]
+        output: String,
+    },
+    /// Print the string metrics for tab-separated pairs on stdin (for
+    /// cross-checking against other implementations).
+    #[command(hide = true)]
+    Metrics,
     /// Write synthetic people data with known duplicates.
     Generate {
         #[arg(long, default_value_t = 100_000)]
@@ -147,7 +180,7 @@ impl Summary {
 fn load(settings: &Settings, input: &InputArgs, staging: &mut Staging, summary: &mut Summary) -> Result<Dataset> {
     let ds = summary.time("load", || {
         let local: Vec<String> = input.input.iter().map(|uri| staging.data(uri)).collect::<Result<_>>()?;
-        data::load(&local, &input.input, &settings.unique_id, &settings.columns(), settings.lowercase)
+        data::load(&local, &input.input, &settings.unique_id, &settings.columns(), settings.lowercase, settings.raw_values)
     })?;
     log!("loaded {} records, {} columns", ds.n, ds.columns.len());
     summary.set("records", ds.n);
@@ -234,6 +267,59 @@ fn main() -> Result<()> {
                 trained.save(&staging.output(path)?)?;
             }
             predict(&ds, &trained, output, &mut indexes, &mut staging, &mut summary)?;
+        }
+        Command::ImportSplink { model, output, settings_only, missing } => {
+            let path = staging.file(model)?;
+            let text = std::fs::read_to_string(&path)?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let imported = splink::import(&value, *missing)?;
+            for note in &imported.notes {
+                log!("note: {note}");
+            }
+            let out = staging.output(output)?;
+            match (imported.model, *settings_only) {
+                (Some(m), false) => {
+                    m.save(&out)?;
+                    log!("trained Splink model converted; ferrolink model saved to {output}");
+                    summary.set("wrote", "model");
+                }
+                (_, true) => {
+                    std::fs::write(&out, serde_json::to_string_pretty(&imported.settings)?)?;
+                    log!("ferrolink settings saved to {output}");
+                    summary.set("wrote", "settings");
+                }
+                (None, false) => bail!(
+                    "{model} has no complete set of m/u probabilities and prior. Pass --missing unobserved (1e-6, as the \
+                     Splink session that trained it scored) or --missing defaults (as Splink scores after reloading the \
+                     JSON), or --settings-only to convert just the settings and train with ferrolink"
+                ),
+            }
+        }
+        Command::ExportSplink { model, output } => {
+            let model = Model::from_path(&staging.file(model)?)?;
+            let value = splink::export(&model)?;
+            std::fs::write(staging.output(output)?, serde_json::to_string_pretty(&value)?)?;
+            log!("Splink settings saved to {output}");
+        }
+        Command::Metrics => {
+            use std::io::{BufRead, Write};
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for line in std::io::stdin().lock().lines() {
+                let line = line?;
+                let Some((a, b)) = line.split_once('\t') else { bail!("expected two tab-separated values: {line:?}") };
+                writeln!(
+                    out,
+                    "{}\t{}\t{:?}\t{:?}\t{:?}",
+                    metrics::levenshtein_bounded_str(a, b, 1_000_000),
+                    metrics::damerau_levenshtein_str(a, b),
+                    metrics::jaro_str(a, b),
+                    metrics::jaro_winkler_str(a, b),
+                    compare::parse_days_strict(a),
+                )?;
+            }
+            out.flush()?;
+            return Ok(());
         }
         Command::Generate { rows, seed, output } => {
             let local = staging.output(output)?;

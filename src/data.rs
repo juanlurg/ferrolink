@@ -98,6 +98,9 @@ pub struct Dataset {
     pub columns: Vec<Column>,
     /// Value ids, row-major: `rows[record * columns.len() + column]`.
     pub rows: Vec<u32>,
+    /// Values were loaded as stored (`raw_values`): SQL semantics apply, so
+    /// a substring past the end of a value is an empty string, not missing.
+    pub raw: bool,
 }
 
 impl Dataset {
@@ -126,7 +129,7 @@ impl Dataset {
 
     /// A dataset from in-memory rows; `sources[i]` is the source of row `i`.
     pub fn from_table(names: &[&str], table: &[Vec<Option<String>>], sources: &[u8]) -> Dataset {
-        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false)).collect();
+        let mut interners: Vec<Interner> = names.iter().map(|_| Interner::new(false, false)).collect();
         let mut rows = Vec::with_capacity(table.len() * names.len());
         for row in table {
             for (interner, value) in interners.iter_mut().zip(row) {
@@ -141,15 +144,18 @@ impl Dataset {
             source_names: (0..=sources.iter().copied().max().unwrap_or(0)).map(|s| format!("source{s}")).collect(),
             columns: names.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect(),
             rows,
+            raw: false,
         }
     }
 }
 
-/// Trimmed (and, if asked, lowercased) form of `value`; `None` when nothing is left.
+/// Trimmed (and, if asked, lowercased) form of `value`; `None` when nothing
+/// is left. With `raw` the value is kept as stored: no trimming, and an empty
+/// string is a value.
 #[inline]
-fn normalise<'a>(value: &'a str, lowercase: bool, buf: &'a mut String) -> Option<&'a str> {
-    let value = value.trim();
-    if value.is_empty() {
+fn normalise<'a>(value: &'a str, lowercase: bool, raw: bool, buf: &'a mut String) -> Option<&'a str> {
+    let value = if raw { value } else { value.trim() };
+    if value.is_empty() && !raw {
         return None;
     }
     if lowercase && value.chars().any(|c| c.is_uppercase()) {
@@ -174,15 +180,16 @@ struct Interner {
     hasher: ahash::RandomState,
     counts: Vec<u32>,
     lowercase: bool,
+    raw: bool,
     buf: String,
 }
 
 impl Interner {
-    fn new(lowercase: bool) -> Self {
-        Self::with_shards(lowercase, 1)
+    fn new(lowercase: bool, raw: bool) -> Self {
+        Self::with_shards(lowercase, raw, 1)
     }
 
-    fn with_shards(lowercase: bool, shards: usize) -> Self {
+    fn with_shards(lowercase: bool, raw: bool, shards: usize) -> Self {
         Interner {
             arena: StrArena::default(),
             hashes: Vec::new(),
@@ -190,6 +197,7 @@ impl Interner {
             hasher: ahash::RandomState::with_seeds(1, 2, 3, 4),
             counts: Vec::new(),
             lowercase,
+            raw,
             buf: String::new(),
         }
     }
@@ -222,11 +230,12 @@ impl Interner {
         id
     }
 
-    /// Id of `value` (`NULL` when it is missing or blank), counting one more record for it.
+    /// Id of `value` (`NULL` when it is missing or, unless `raw`, blank),
+    /// counting one more record for it.
     #[inline]
     fn intern(&mut self, value: Option<&str>) -> u32 {
         let mut buf = std::mem::take(&mut self.buf);
-        let id = match value.and_then(|v| normalise(v, self.lowercase, &mut buf)) {
+        let id = match value.and_then(|v| normalise(v, self.lowercase, self.raw, &mut buf)) {
             Some(v) => {
                 let hash = self.hasher.hash_one(v);
                 self.intern_hashed(v, hash, 1)
@@ -440,7 +449,14 @@ fn expand_inputs(inputs: &[String]) -> Result<Vec<(usize, String)>> {
 /// Loads `inputs` (CSV or Parquet files, or directories of them), keeping only
 /// the id column and `columns`. Each `inputs` entry is one source dataset,
 /// reported in the output under the matching entry of `names`.
-pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[String], lowercase: bool) -> Result<Dataset> {
+pub fn load(
+    inputs: &[String],
+    names: &[String],
+    id_column: &str,
+    columns: &[String],
+    lowercase: bool,
+    raw: bool,
+) -> Result<Dataset> {
     if inputs.is_empty() {
         bail!("no input given");
     }
@@ -449,7 +465,7 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     }
     let mut ids = IdBuilder::Int(Vec::new());
     let mut source: Vec<u8> = Vec::new();
-    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::with_shards(lowercase, 64)).collect();
+    let mut interners: Vec<Interner> = columns.iter().map(|_| Interner::with_shards(lowercase, raw, 64)).collect();
     // Value ids, row-major.
     let mut rows: Vec<u32> = Vec::new();
 
@@ -470,7 +486,7 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     }
     let ids = ids.finish();
     let columns = columns.iter().zip(interners).map(|(name, it)| it.into_column(name)).collect();
-    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows })
+    Ok(Dataset { n, ids, source, source_names: names.to_vec(), columns, rows, raw })
 }
 
 /// One column of one row group, dictionary-encoded on its own: `ids` index
@@ -522,6 +538,7 @@ fn load_parquet(
         }
     }
     let lowercase = interners.first().is_some_and(|i| i.lowercase);
+    let raw = interners.first().is_some_and(|i| i.raw);
 
     // The same file read so that text columns come back as the file's own
     // dictionaries (indices plus distinct values) instead of one string per row.
@@ -603,7 +620,7 @@ fn load_parquet(
             return Ok(if strs.len() == 0 { Decoded::IntIds(ints) } else { Decoded::StrIds(strs) });
         }
 
-        let mut chunk = Chunk { dict: Interner::new(lowercase), ids: Vec::with_capacity(n) };
+        let mut chunk = Chunk { dict: Interner::new(lowercase, raw), ids: Vec::with_capacity(n) };
         const UNSEEN: u32 = u32::MAX - 1;
         // Local id of each entry of the dictionary the current batches share.
         let mut entry_ids: Vec<u32> = Vec::new();
@@ -809,6 +826,7 @@ mod tests {
                 0 => None,
                 1 => Some("  ".to_string()),
                 2 => Some(format!(" Name{} ", next(50))),
+                3 if next(4) == 0 => Some(String::new()),
                 _ => Some(format!("name{}", next(50))),
             })
             .collect();
@@ -831,12 +849,14 @@ mod tests {
         )
         .unwrap();
 
-        for (case, lowercase) in [(0, false), (1, true), (2, false)] {
+        // Cases 3 and 4 keep values as stored (`raw`): padding stays and a
+        // blank or empty string is a value; only a real null is missing.
+        for (case, lowercase, raw) in [(0, false, false), (1, true, false), (2, false, false), (3, false, true), (4, true, true)] {
             let path = std::env::temp_dir().join(format!("ferrolink_load_test_{}_{case}.parquet", std::process::id()));
             // Several row groups; case 2 stores `high` without a dictionary and
             // forces `low` to fall back from its dictionary part-way through.
             let mut props = WriterProperties::builder().set_max_row_group_row_count(Some(3_000));
-            if case == 2 {
+            if case == 2 || case == 4 {
                 props = props
                     .set_column_dictionary_enabled(ColumnPath::from("high"), false)
                     .set_dictionary_page_size_limit(64)
@@ -848,10 +868,10 @@ mod tests {
 
             let path_str = path.to_string_lossy().into_owned();
             let columns = ["low".to_string(), "high".to_string()];
-            let ds = load(&[path_str.clone()], &[path_str], "unique_id", &columns, lowercase).unwrap();
+            let ds = load(&[path_str.clone()], &[path_str], "unique_id", &columns, lowercase, raw).unwrap();
             std::fs::remove_file(&path).unwrap();
 
-            let mut expected: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase)).collect();
+            let mut expected: Vec<Interner> = columns.iter().map(|_| Interner::new(lowercase, raw)).collect();
             let mut expected_rows = Vec::new();
             for i in 0..n {
                 expected_rows.push(expected[0].intern(low[i].as_deref()));
@@ -865,6 +885,21 @@ mod tests {
                 assert_eq!(col.counts, want.counts, "case {case}");
             }
             assert!(ds.rows.contains(&NULL));
+            assert_eq!(ds.raw, raw);
+            // Spelled out, so the check does not lean on `Interner` alone.
+            let low_values: Vec<&str> = ds.columns[0].values.iter().collect();
+            let nulls = |col: usize| (0..n).filter(|&i| ds.rows[i * 2 + col] == NULL).count();
+            let blank = low.iter().filter(|v| v.as_deref() == Some("  ")).count();
+            let missing = low.iter().filter(|v| v.is_none()).count();
+            if raw {
+                assert!(low_values.contains(&"  "), "case {case}");
+                assert!(low_values.contains(&""), "case {case}");
+                assert!(low_values.iter().any(|v| v.starts_with(' ') && v.ends_with(' ') && v.len() > 2), "case {case}");
+                assert_eq!(nulls(0), missing, "case {case}");
+            } else {
+                assert!(low_values.iter().all(|v| !v.is_empty() && v.trim() == *v), "case {case}");
+                assert_eq!(nulls(0), missing + blank + low.iter().filter(|v| v.as_deref() == Some("")).count(), "case {case}");
+            }
         }
         // Both ways of reading a text column were exercised.
         assert!(DICTIONARY_BATCHES.load(Ordering::Relaxed) > 0);
