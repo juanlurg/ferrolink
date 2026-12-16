@@ -70,10 +70,12 @@ struct Scorer {
     /// `best_from[k][i]`: the most comparison `k` can weigh at level `i` or
     /// later (ignoring `exact` levels, which different values cannot hit).
     best_from: Vec<Vec<f64>>,
-    /// Comparisons settled by integer compares alone, in order.
-    cheap: Vec<usize>,
-    /// Comparisons that may need a string metric, most decisive first.
-    costly: Vec<usize>,
+    /// `exact_only[k]`: two different values can only land on "else".
+    exact_only: Vec<bool>,
+    /// Comparisons whose level is open when the values differ: those with
+    /// numeric levels first (they are cheap to settle), then the ones that
+    /// may need a string metric, most decisive first.
+    open: Vec<usize>,
 }
 
 impl Scorer {
@@ -132,13 +134,15 @@ impl Scorer {
             best_distinct.push(best[0]);
             best_from.push(best);
         }
-        let cheap: Vec<usize> = (0..weights.len()).filter(|&k| cmp.is_cheap(k)).collect();
-        let mut costly: Vec<usize> = (0..weights.len()).filter(|&k| !cmp.is_cheap(k)).collect();
+        let exact_only: Vec<bool> = (0..weights.len()).map(|k| cmp.is_exact_only(k)).collect();
+        let mut open: Vec<usize> = (0..weights.len()).filter(|&k| !exact_only[k]).collect();
         // Settle first the comparison whose outcome moves the weight most: a
         // miss there is the likeliest to rule the pair out.
         let swing = |k: usize| best_distinct[k] - weights[k][weights[k].len() - 2];
-        costly.sort_by(|&x, &y| swing(y).total_cmp(&swing(x)).then(x.cmp(&y)));
-        Scorer { prior, weights, tf, mults, cut, best_distinct, best_from, cheap, costly }
+        open.sort_by(|&x, &y| {
+            (cmp.is_cheap(y).cmp(&cmp.is_cheap(x))).then(swing(y).total_cmp(&swing(x))).then(x.cmp(&y))
+        });
+        Scorer { prior, weights, tf, mults, cut, best_distinct, best_from, exact_only, open }
     }
 
     /// Returns `(match weight, pattern)` for records `i` and `j` of a gathered block.
@@ -159,81 +163,134 @@ impl Scorer {
         (weight, pattern)
     }
 
-    /// Like `score`, but `None` for a pair whose weight is certain to fall
-    /// short of `cut`, found out with as few string comparisons as possible.
+    /// Scores record `i` of a gathered block against every record after it,
+    /// pushing the pairs that reach `keep_weight` to `buf`. Pairs whose weight
+    /// is certain to fall short of `cut` are dropped with as few string
+    /// comparisons as possible:
     ///
-    /// The cheap part of every comparison (null? same value?) is done first.
-    /// What is left open is then bounded from above by each comparison's best
-    /// remaining level; a pair that cannot reach the cut even so is dropped,
-    /// and each costly comparison is only resolved as far as needed to tell
-    /// whether the pair can still make it. A pair that survives has every
-    /// level resolved exactly and gets the same weight as `score` gives it.
+    /// 1. One sweep per comparison adds up an upper bound on each pair's
+    ///    weight from integer compares alone: the true weight where the
+    ///    values are equal or missing, the best level still possible where
+    ///    they differ.
+    /// 2. Pairs whose bound reaches the cut have their open comparisons
+    ///    resolved one by one, most decisive first, each only as far as needed
+    ///    to tell whether the pair can still make it.
+    ///
+    /// A pair that survives has every level resolved exactly and gets the
+    /// same weight as `score` gives it.
     #[inline(always)]
-    fn score_lazy(&self, cut: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
-        const OPEN: u8 = u8::MAX;
+    fn score_row(
+        &self,
+        cut: f64,
+        keep_weight: f32,
+        cmp: &Comparer,
+        local: &Gathered,
+        records: &[u32],
+        i: usize,
+        skip: Option<&[u8]>,
+        buf: &mut Buffer,
+    ) {
+        let candidates = records.len() - i - 1;
         let n_cmp = self.weights.len();
+        let bounds = &mut buf.bounds;
+        bounds.clear();
+        bounds.resize(candidates, self.prior);
+        for k in 0..n_cmp {
+            let a = cmp.local_value(k, local, i);
+            if a == NULL {
+                continue;
+            }
+            let mut same = self.weights[k][0];
+            if let Some(tf) = &self.tf[k] {
+                same += tf[a as usize] as f64;
+            }
+            cmp.add_weights_row(k, local, i, same, self.best_distinct[k], bounds);
+        }
+        for t in 0..candidates {
+            if skip.is_some_and(|s| s[t] != 0) {
+                continue;
+            }
+            buf.compared += 1;
+            let bound = buf.bounds[t];
+            if bound < cut {
+                continue;
+            }
+            let j = i + 1 + t;
+            let Some((weight, pattern)) = self.resolve(cut, bound, cmp, local, i, j) else { continue };
+            if weight as f32 >= keep_weight {
+                buf.rows.push((records[i], records[j], weight as f32, pattern));
+                if buf.rows.len() >= 16_384 {
+                    buf.flush();
+                }
+            }
+        }
+    }
+
+    /// Second step of `score_row` for one pair: `bound` is the upper bound on
+    /// its weight from the first step.
+    #[inline(always)]
+    fn resolve(&self, cut: f64, mut bound: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
         let mut levels = [0u8; MAX_LAZY];
-        // Upper bound on the pair's weight given what is known so far.
-        let mut bound = self.prior;
-        for &k in &self.cheap {
-            let level = cmp.level_local(k, local, i, j);
-            levels[k] = level;
-            bound += self.weights[k][level as usize];
-            if level == 0 {
-                if let Some(tf) = &self.tf[k] {
-                    bound += tf[cmp.local_value(k, local, i) as usize] as f64;
-                }
-            }
-        }
-        let mut open = 0usize;
-        for &k in &self.costly {
+        for &k in &self.open {
             let (a, b) = cmp.local_values(k, local, i, j);
-            if a == NULL || b == NULL {
-                levels[k] = self.weights[k].len() as u8 - 1;
-            } else if a == b {
-                levels[k] = 0;
-                bound += self.weights[k][0];
-                if let Some(tf) = &self.tf[k] {
-                    bound += tf[a as usize] as f64;
-                }
-            } else {
-                levels[k] = OPEN;
-                bound += self.best_distinct[k];
-                open += 1;
+            if a == NULL || b == NULL || a == b {
+                continue;
             }
-        }
-        if bound < cut {
-            return None;
-        }
-        if open > 0 {
-            for &k in &self.costly {
-                if levels[k] != OPEN {
-                    continue;
-                }
-                // What this comparison must contribute for the pair to make
-                // the cut if every other open comparison does its best.
-                let needed = cut - (bound - self.best_distinct[k]);
-                let best_from = &self.best_from[k];
-                let level = cmp.level_local_distinct(k, local, i, j, |level| best_from[level] < needed)?;
-                levels[k] = level;
-                bound += self.weights[k][level as usize] - self.best_distinct[k];
-            }
+            // What this comparison must contribute for the pair to make the
+            // cut if every other open comparison does its best.
+            let needed = cut - (bound - self.best_distinct[k]);
+            let best_from = &self.best_from[k];
+            let level = cmp.level_local_distinct(k, local, i, j, |level| best_from[level] < needed)?;
+            levels[k] = level;
+            bound += self.weights[k][level as usize] - self.best_distinct[k];
         }
         // Everything is known: add up in the same order as `score` does, so
         // the result is bit-for-bit the same.
         let mut weight = self.prior;
         let mut pattern = 0u64;
-        for k in 0..n_cmp {
-            let level = levels[k];
+        for k in 0..self.weights.len() {
+            let (a, b) = cmp.local_values(k, local, i, j);
+            let n = self.weights[k].len() as u8 - 2;
+            let level = if a == NULL || b == NULL {
+                n + 1
+            } else if a == b {
+                0
+            } else if self.exact_only[k] {
+                n
+            } else {
+                levels[k]
+            };
             weight += self.weights[k][level as usize];
             pattern += level as u64 * self.mults[k];
             if level == 0 {
                 if let Some(tf) = &self.tf[k] {
-                    weight += tf[cmp.local_value(k, local, i) as usize] as f64;
+                    weight += tf[a as usize] as f64;
                 }
             }
         }
         Some((weight, pattern))
+    }
+
+    /// Like `score`, but `None` for a pair whose weight is certain to fall
+    /// short of `cut`. Slow reference for `score_row`, pair by pair.
+    #[cfg(test)]
+    fn score_lazy(&self, cut: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
+        let mut bound = self.prior;
+        for k in 0..self.weights.len() {
+            let (a, b) = cmp.local_values(k, local, i, j);
+            if a == NULL || b == NULL {
+                continue;
+            }
+            bound += if a == b {
+                self.weights[k][0] + self.tf[k].as_ref().map_or(0.0, |tf| tf[a as usize] as f64)
+            } else {
+                self.best_distinct[k]
+            };
+        }
+        if bound < cut {
+            return None;
+        }
+        self.resolve(cut, bound, cmp, local, i, j)
     }
 }
 
@@ -245,6 +302,8 @@ struct Buffer {
     rows: Vec<Scored>,
     compared: u64,
     tx: mpsc::SyncSender<Vec<Scored>>,
+    /// Upper bounds on the weights of the row being scored.
+    bounds: Vec<f64>,
 }
 
 impl Buffer {
@@ -268,21 +327,25 @@ impl PairVisitor<Gathered> for ScorePairs<'_> {
     type State = Buffer;
 
     fn init(&self) -> Buffer {
-        Buffer { rows: Vec::new(), compared: 0, tx: self.tx.clone() }
+        Buffer { rows: Vec::new(), compared: 0, tx: self.tx.clone(), bounds: Vec::new() }
     }
 
     #[inline(always)]
-    fn visit(&self, buf: &mut Buffer, local: &Gathered, i: usize, j: usize, a: u32, b: u32) {
-        buf.compared += 1;
-        let scored = match self.scorer.cut {
-            Some(cut) => self.scorer.score_lazy(cut, self.cmp, local, i, j),
-            None => Some(self.scorer.score(self.cmp, local, i, j)),
-        };
-        let Some((weight, pattern)) = scored else { return };
-        if weight as f32 >= self.keep_weight {
-            buf.rows.push((a, b, weight as f32, pattern));
-            if buf.rows.len() >= 16_384 {
-                buf.flush();
+    fn visit_row(&self, buf: &mut Buffer, local: &Gathered, records: &[u32], i: usize, skip: Option<&[u8]>) {
+        if let Some(cut) = self.scorer.cut {
+            return self.scorer.score_row(cut, self.keep_weight, self.cmp, local, records, i, skip, buf);
+        }
+        for j in i + 1..records.len() {
+            if skip.is_some_and(|s| s[j - i - 1] != 0) {
+                continue;
+            }
+            buf.compared += 1;
+            let (weight, pattern) = self.scorer.score(self.cmp, local, i, j);
+            if weight as f32 >= self.keep_weight {
+                buf.rows.push((records[i], records[j], weight as f32, pattern));
+                if buf.rows.len() >= 16_384 {
+                    buf.flush();
+                }
             }
         }
     }
@@ -567,13 +630,30 @@ mod tests {
             for keep in [-30.0f32, -8.0, -2.5, 0.0, 3.17, 9.0, 25.0] {
                 let scorer = Scorer::new(&ds, &cmp, &model, keep);
                 let cut = scorer.cut.expect("finite model");
+                let (tx, rx) = mpsc::sync_channel(1024);
+                let mut buf = Buffer { rows: Vec::new(), compared: 0, tx, bounds: Vec::new() };
                 let (mut kept, mut dropped_early) = (0u64, 0u64);
                 for i in 0..ds.n {
+                    // Every third row also leaves some pairs out, as a scan does
+                    // for pairs an earlier rule produced.
+                    let skip: Option<Vec<u8>> =
+                        (i % 3 == 0).then(|| (i + 1..ds.n).map(|j| (mix64((i * 1000 + j) as u64) % 4 == 0) as u8).collect());
+                    let before = buf.compared;
+                    scorer.score_row(cut, keep, &cmp, &local, &everyone, i, skip.as_deref(), &mut buf);
+                    buf.flush();
+                    let mut got: Vec<Scored> = rx.try_iter().flatten().collect();
+                    got.sort_by_key(|r| r.1);
+                    let mut expected: Vec<Scored> = Vec::new();
+                    let mut compared = 0;
                     for j in i + 1..ds.n {
+                        if skip.as_ref().is_some_and(|s| s[j - i - 1] != 0) {
+                            continue;
+                        }
+                        compared += 1;
                         let (weight, pattern) = scorer.score(&cmp, &local, i, j);
                         let lazy = scorer.score_lazy(cut, &cmp, &local, i, j);
                         if weight as f32 >= keep {
-                            kept += 1;
+                            expected.push((i as u32, j as u32, weight as f32, pattern));
                             let (lazy_weight, lazy_pattern) = lazy.expect("a kept pair was dropped");
                             assert_eq!(lazy_weight.to_bits(), weight.to_bits());
                             assert_eq!(lazy_pattern, pattern);
@@ -584,6 +664,12 @@ mod tests {
                             dropped_early += 1;
                         }
                     }
+                    assert_eq!(buf.compared - before, compared);
+                    assert_eq!(got.len(), expected.len(), "row {i} keep {keep}");
+                    for (g, e) in got.iter().zip(&expected) {
+                        assert_eq!((g.0, g.1, g.2.to_bits(), g.3), (e.0, e.1, e.2.to_bits(), e.3));
+                    }
+                    kept += expected.len() as u64;
                 }
                 total_kept += kept;
                 total_dropped_early += dropped_early;

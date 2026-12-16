@@ -143,16 +143,28 @@ fn level_shares(hist: &Hist, cmp: &Comparer) -> Vec<Vec<f64>> {
 /// Counts the comparison pattern of every pair of a scan.
 struct CountPatterns<'a>(&'a Comparer<'a>);
 
-impl PairVisitor<Gathered> for CountPatterns<'_> {
-    type State = PatternCounts;
+/// A batch's pattern counts plus a buffer for the patterns of one row.
+struct RowCounts {
+    counts: PatternCounts,
+    row: Vec<u64>,
+}
 
-    fn init(&self) -> PatternCounts {
-        PatternCounts::new(self.0.n_patterns)
+impl PairVisitor<Gathered> for CountPatterns<'_> {
+    type State = RowCounts;
+
+    fn init(&self) -> RowCounts {
+        RowCounts { counts: PatternCounts::new(self.0.n_patterns), row: Vec::new() }
     }
 
     #[inline(always)]
-    fn visit(&self, h: &mut PatternCounts, local: &Gathered, i: usize, j: usize, _: u32, _: u32) {
-        h.add(self.0.pattern_local(local, i, j), 1);
+    fn visit_row(&self, state: &mut RowCounts, local: &Gathered, records: &[u32], i: usize, skip: Option<&[u8]>) {
+        // One sweep over the row per comparison builds up the patterns.
+        state.row.clear();
+        state.row.resize(records.len() - i - 1, 0);
+        for k in 0..self.0.len() {
+            self.0.add_levels_row(k, local, i, skip, &mut state.row);
+        }
+        state.counts.add_all(&state.row, skip);
     }
 }
 
@@ -288,10 +300,10 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
         };
         let counts = scan
             .fold_with(&cmp, &CountPatterns(&cmp), |mut x, y| {
-                x.merge(y);
+                x.counts.merge(y.counts);
                 x
             })
-            .unwrap_or_else(|| PatternCounts::new(cmp.n_patterns));
+            .map_or_else(|| PatternCounts::new(cmp.n_patterns), |state| state.counts);
         let hist = Hist::new(&cmp, &counts);
         let seen = hist.total();
         if seen == 0.0 {

@@ -190,17 +190,22 @@ impl Gather for NoGather {
     fn gather(&self, _: &[u32], _: &mut ()) {}
 }
 
-/// What a scan does with each candidate pair. A trait rather than a closure so
-/// that `visit` can be forced inline into the scan loop, which is compiled
-/// once per supported CPU feature level.
+/// What a scan does with its candidate pairs. Pairs are handed over a row at
+/// a time (one record against all the records after it in its block) so the
+/// work can be organised per column rather than per pair. A trait rather than
+/// a closure so that `visit_row` can be forced inline into the scan loop,
+/// which is compiled once per supported CPU feature level.
 pub trait PairVisitor<L>: Sync {
     type State: Send;
 
     /// A fresh state for one batch of work.
     fn init(&self) -> Self::State;
 
-    /// Called for records `a < b`, at positions `i`, `j` of `local`.
-    fn visit(&self, state: &mut Self::State, local: &L, i: usize, j: usize, a: u32, b: u32);
+    /// Called for the pairs of `records[i]` with each of `records[i + 1..]`
+    /// (`local` describes `records`, position for position). When `skip` is
+    /// given, `skip[t] != 0` means the pair with `records[i + 1 + t]` is not a
+    /// candidate and must be left out.
+    fn visit_row(&self, state: &mut Self::State, local: &L, records: &[u32], i: usize, skip: Option<&[u8]>);
 }
 
 /// Adapts a pair of closures to `PairVisitor`.
@@ -222,8 +227,13 @@ where
     }
 
     #[inline(always)]
-    fn visit(&self, state: &mut S, local: &L, i: usize, j: usize, a: u32, b: u32) {
-        (self.visit)(state, local, i, j, a, b)
+    fn visit_row(&self, state: &mut S, local: &L, records: &[u32], i: usize, skip: Option<&[u8]>) {
+        for j in i + 1..records.len() {
+            if skip.is_some_and(|s| s[j - i - 1] != 0) {
+                continue;
+            }
+            (self.visit)(state, local, i, j, records[i], records[j])
+        }
     }
 }
 
@@ -253,9 +263,11 @@ struct Unit {
 #[derive(Default)]
 struct Scratch<L> {
     local: L,
-    /// `earlier_keys[i * earlier.len() + e]`: key of local record `i` under earlier rule `e`.
-    earlier_keys: Vec<u32>,
+    /// `earlier_keys[e][i]`: key of local record `i` under earlier rule `e`.
+    earlier_keys: Vec<Vec<u32>>,
     sources: Vec<u8>,
+    /// Per candidate of the current row: non-zero when the pair is not one.
+    skip: Vec<u8>,
 }
 
 impl PairScan<'_> {
@@ -368,29 +380,41 @@ impl PairScan<'_> {
             let records = &index.members[(index.offsets[block] + unit.from) as usize..index.offsets[block + 1] as usize];
             gather.gather(records, &mut scratch.local);
             if n_earlier > 0 {
-                scratch.earlier_keys.clear();
-                for &r in records {
-                    scratch.earlier_keys.extend(self.earlier.iter().map(|e| e.key[r as usize]));
+                scratch.earlier_keys.resize_with(n_earlier, Vec::new);
+                for (keys, earlier) in scratch.earlier_keys.iter_mut().zip(self.earlier) {
+                    keys.clear();
+                    keys.extend(records.iter().map(|&r| earlier.key[r as usize]));
                 }
             }
             if cross_source_only {
                 scratch.sources.clear();
                 scratch.sources.extend(records.iter().map(|&r| self.ds.source[r as usize]));
             }
-            let (keys, sources) = (&scratch.earlier_keys, &scratch.sources);
 
             for i in 0..(unit.to - unit.from) as usize {
-                let keys_i = &keys[i * n_earlier..(i + 1) * n_earlier];
-                for j in i + 1..records.len() {
-                    if cross_source_only && sources[i] == sources[j] {
-                        continue;
+                let skip = if n_earlier > 0 || cross_source_only {
+                    let skip = &mut scratch.skip;
+                    skip.clear();
+                    skip.resize(records.len() - i - 1, 0);
+                    for keys in &scratch.earlier_keys[..n_earlier] {
+                        let key = keys[i];
+                        if key != NULL {
+                            for (s, &other) in skip.iter_mut().zip(&keys[i + 1..]) {
+                                *s |= (other == key) as u8;
+                            }
+                        }
                     }
-                    let keys_j = &keys[j * n_earlier..(j + 1) * n_earlier];
-                    if keys_i.iter().zip(keys_j).any(|(x, y)| x == y && *x != NULL) {
-                        continue;
+                    if cross_source_only {
+                        let source = scratch.sources[i];
+                        for (s, &other) in skip.iter_mut().zip(&scratch.sources[i + 1..]) {
+                            *s |= (other == source) as u8;
+                        }
                     }
-                    visitor.visit(&mut state, &scratch.local, i, j, records[i], records[j]);
-                }
+                    Some(&skip[..])
+                } else {
+                    None
+                };
+                visitor.visit_row(&mut state, &scratch.local, records, i, skip);
             }
         }
         state

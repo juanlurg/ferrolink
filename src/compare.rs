@@ -75,36 +75,59 @@ impl Signature {
     }
 }
 
-/// What a pair's signatures prove about its strings.
+/// What a pair's signatures prove about its strings. The bounds themselves
+/// are worked out on demand: most comparisons only ever ask for one of them.
 struct Bounds {
-    /// Any edit distance is at least this.
-    min_edits: u32,
-    /// Jaro similarity is at most this.
-    max_jaro: f64,
-    /// Jaro-Winkler similarity is at most this.
-    max_jaro_winkler: f64,
+    /// False when either signature is unusable; nothing is ruled out then.
+    usable: bool,
+    /// Characters the two values have in common, counted with multiplicity.
+    common: u32,
+    la: u32,
+    lb: u32,
+    /// Bytes where the two prefixes differ.
+    prefix_diff: u32,
 }
 
 impl Bounds {
-    const NONE: Bounds = Bounds { min_edits: 0, max_jaro: 1.0, max_jaro_winkler: 1.0 };
+    const NONE: Bounds = Bounds { usable: false, common: 0, la: 0, lb: 0, prefix_diff: 0 };
 
     #[inline(always)]
-    fn new(a: Signature, b: Signature) -> Bounds {
+    fn new(a: &Signature, b: &Signature) -> Bounds {
         if !(a.usable && b.usable) {
             return Bounds::NONE;
         }
         let common: u32 = a.counts.iter().zip(&b.counts).map(|(x, y)| (x & y).count_ones()).sum();
-        let (la, lb) = (a.len as u32, b.len as u32);
-        // Every character of the longer value without a partner costs an edit.
-        let min_edits = la.max(lb) - common;
-        // Jaro with every common character matched and none out of order.
-        let m = common as f64;
-        let max_jaro = if common == 0 { 0.0 } else { (m / la as f64 + m / lb as f64 + 1.0) / 3.0 };
+        Bounds { usable: true, common, la: a.len as u32, lb: b.len as u32, prefix_diff: a.prefix ^ b.prefix }
+    }
+
+    /// Any edit distance is at least this: every character of the longer
+    /// value without a partner costs an edit.
+    #[inline(always)]
+    fn min_edits(&self) -> u32 {
+        if self.usable { self.la.max(self.lb) - self.common } else { 0 }
+    }
+
+    /// Jaro similarity is at most this: every common character matched and
+    /// none out of order.
+    #[inline(always)]
+    fn max_jaro(&self) -> f64 {
+        if !self.usable {
+            return 1.0;
+        }
+        let m = self.common as f64;
+        if self.common == 0 { 0.0 } else { (m / self.la as f64 + m / self.lb as f64 + 1.0) / 3.0 }
+    }
+
+    /// Jaro-Winkler similarity is at most this.
+    #[inline(always)]
+    fn max_jaro_winkler(&self) -> f64 {
+        if !self.usable {
+            return 1.0;
+        }
+        let max_jaro = self.max_jaro();
         // Distinct values cannot agree on padding, so this is the true common prefix (capped at 4).
-        let prefix = ((a.prefix ^ b.prefix).trailing_zeros() / 8).min(4);
-        let max_jaro_winkler =
-            if max_jaro <= 0.7 { max_jaro } else { max_jaro + prefix as f64 * 0.1 * (1.0 - max_jaro) };
-        Bounds { min_edits, max_jaro, max_jaro_winkler }
+        let prefix = (self.prefix_diff.trailing_zeros() / 8).min(4);
+        if max_jaro <= 0.7 { max_jaro } else { max_jaro + prefix as f64 * 0.1 * (1.0 - max_jaro) }
     }
 }
 
@@ -136,6 +159,8 @@ struct Compiled {
     text: Text,
     /// One per distinct value; empty when `text` is `Unused` or `Wide`.
     signatures: Vec<Signature>,
+    /// Every level is `exact`: two different values always land on "else".
+    exact_only: bool,
 }
 
 pub struct Comparer<'a> {
@@ -152,26 +177,38 @@ pub struct Comparer<'a> {
     n_signatures: usize,
 }
 
-/// A block's records copied side by side: their rows and their signatures.
+/// A block's records copied into contiguous memory, one array per
+/// comparison, so a record can be compared with all the records after it in
+/// one sweep per comparison.
 #[derive(Default)]
 pub struct Gathered {
-    rows: Vec<u32>,
-    signatures: Vec<Signature>,
+    /// `values[k][i]`: value id of record `i` in the column of comparison `k`.
+    values: Vec<Vec<u32>>,
+    /// `signatures[slot][i]` for the comparisons that have signatures.
+    signatures: Vec<Vec<Signature>>,
 }
 
 impl Gather for Comparer<'_> {
     type Local = Gathered;
 
     fn gather(&self, records: &[u32], local: &mut Gathered) {
-        local.rows.clear();
-        local.signatures.clear();
+        local.values.resize_with(self.comps.len(), Vec::new);
+        local.signatures.resize_with(self.n_signatures, Vec::new);
+        for v in &mut local.values {
+            v.clear();
+            v.reserve(records.len());
+        }
+        for v in &mut local.signatures {
+            v.clear();
+            v.reserve(records.len());
+        }
         for &r in records {
             let row = self.ds.row(r);
-            local.rows.extend_from_slice(row);
-            for (c, slot) in self.comps.iter().zip(&self.signature_slot) {
-                if slot.is_some() {
-                    let id = row[c.col];
-                    local.signatures.push(if id == NULL { Signature::NONE } else { c.signatures[id as usize] });
+            for (k, c) in self.comps.iter().enumerate() {
+                let id = row[c.col];
+                local.values[k].push(id);
+                if let Some(slot) = self.signature_slot[k] {
+                    local.signatures[slot].push(if id == NULL { Signature::NONE } else { c.signatures[id as usize] });
                 }
             }
         }
@@ -251,6 +288,7 @@ impl<'a> Comparer<'a> {
                 numeric,
                 text,
                 signatures,
+                exact_only: c.levels.iter().all(|l| *l == Level::Exact),
             });
         }
         let radices: Vec<u64> = comps.iter().map(|c| c.levels.len() as u64 + 2).collect();
@@ -294,7 +332,7 @@ impl<'a> Comparer<'a> {
             if c.signatures.is_empty() {
                 Bounds::NONE
             } else {
-                Bounds::new(c.signatures[a as usize], c.signatures[b as usize])
+                Bounds::new(&c.signatures[a as usize], &c.signatures[b as usize])
             }
         })
     }
@@ -303,15 +341,91 @@ impl<'a> Comparer<'a> {
     #[inline(always)]
     pub fn level_local(&self, k: usize, local: &Gathered, i: usize, j: usize) -> u8 {
         let c = &self.comps[k];
-        let stride = self.ds.columns.len();
-        let (a, b) = (local.rows[i * stride + c.col], local.rows[j * stride + c.col]);
+        let (a, b) = self.local_values(k, local, i, j);
         self.level_of(c, a, b, || match self.signature_slot[k] {
-            Some(slot) => Bounds::new(
-                local.signatures[i * self.n_signatures + slot],
-                local.signatures[j * self.n_signatures + slot],
-            ),
+            Some(slot) => Bounds::new(&local.signatures[slot][i], &local.signatures[slot][j]),
             None => Bounds::NONE,
         })
+    }
+
+    /// Adds `level * weight of comparison k in the pattern` to `patterns[t]`
+    /// for record `i` of a gathered block against record `i + 1 + t`, for
+    /// every record after `i`. Pairs flagged in `skip` may be left untouched.
+    #[inline(always)]
+    pub fn add_levels_row(&self, k: usize, local: &Gathered, i: usize, skip: Option<&[u8]>, patterns: &mut [u64]) {
+        let c = &self.comps[k];
+        let mult = self.mults[k];
+        let values = &local.values[k];
+        let a = values[i];
+        let rest = &values[i + 1..];
+        let n = c.levels.len() as u64;
+        let (on_null, on_else) = ((n + 1) * mult, n * mult);
+        if a == NULL {
+            for p in patterns.iter_mut() {
+                *p += on_null;
+            }
+            return;
+        }
+        if c.exact_only {
+            for (p, &b) in patterns.iter_mut().zip(rest) {
+                *p += if b == a {
+                    0
+                } else if b == NULL {
+                    on_null
+                } else {
+                    on_else
+                };
+            }
+            return;
+        }
+        let signatures = self.signature_slot[k].map(|slot| &local.signatures[slot][i..]);
+        for (t, (p, &b)) in patterns.iter_mut().zip(rest).enumerate() {
+            if b == a {
+                continue;
+            }
+            if b == NULL {
+                *p += on_null;
+                continue;
+            }
+            if skip.is_some_and(|s| s[t] != 0) {
+                continue;
+            }
+            let level = self.level_of_distinct(
+                c,
+                a,
+                b,
+                || match signatures {
+                    Some(s) => Bounds::new(&s[0], &s[t + 1]),
+                    None => Bounds::NONE,
+                },
+                |_| false,
+            );
+            *p += level.unwrap_or(n as u8) as u64 * mult;
+        }
+    }
+
+    /// For record `i` of a gathered block against every record after it: adds
+    /// `same` to `sums[t]` where record `i + 1 + t` has the same value in the
+    /// column of comparison `k`, `distinct` where it has a different one, and
+    /// nothing where it has none. Record `i` itself must have a value.
+    #[inline(always)]
+    pub fn add_weights_row(&self, k: usize, local: &Gathered, i: usize, same: f64, distinct: f64, sums: &mut [f64]) {
+        let values = &local.values[k];
+        let a = values[i];
+        for (s, &b) in sums.iter_mut().zip(&values[i + 1..]) {
+            *s += if b == a {
+                same
+            } else if b == NULL {
+                0.0
+            } else {
+                distinct
+            };
+        }
+    }
+
+    /// Whether every level of comparison `k` is `exact`.
+    pub fn is_exact_only(&self, k: usize) -> bool {
+        self.comps[k].exact_only
     }
 
     /// Level for two value ids; `bounds` is only consulted when the values
@@ -344,6 +458,7 @@ impl<'a> Comparer<'a> {
     ) -> Option<u8> {
         let n = c.levels.len() as u8;
         let bounds = if self.filter { bounds() } else { Bounds::NONE };
+        let (mut max_jaro, mut max_jw) = (f64::NAN, f64::NAN);
         let (mut jaro, mut jw) = (f64::NAN, f64::NAN);
         let (mut lev, mut dl) = (u32::MAX, u32::MAX);
         for (i, level) in c.levels.iter().enumerate() {
@@ -353,7 +468,7 @@ impl<'a> Comparer<'a> {
             let hit = match *level {
                 Level::Exact => false,
                 Level::Levenshtein(max) => {
-                    bounds.min_edits <= max && {
+                    bounds.min_edits() <= max && {
                         if lev == u32::MAX {
                             lev = self.levenshtein(c, a, b);
                         }
@@ -361,7 +476,7 @@ impl<'a> Comparer<'a> {
                     }
                 }
                 Level::DamerauLevenshtein(max) => {
-                    bounds.min_edits <= max && {
+                    bounds.min_edits() <= max && {
                         if dl == u32::MAX {
                             dl = self.damerau_levenshtein(c, a, b);
                         }
@@ -369,7 +484,10 @@ impl<'a> Comparer<'a> {
                     }
                 }
                 Level::Jaro(t) => {
-                    bounds.max_jaro >= t - BOUND_SLACK && {
+                    if max_jaro.is_nan() {
+                        max_jaro = bounds.max_jaro();
+                    }
+                    max_jaro >= t - BOUND_SLACK && {
                         if jaro.is_nan() {
                             jaro = self.jaro(c, a, b);
                         }
@@ -377,7 +495,10 @@ impl<'a> Comparer<'a> {
                     }
                 }
                 Level::JaroWinkler(t) => {
-                    bounds.max_jaro_winkler >= t - BOUND_SLACK && {
+                    if max_jw.is_nan() {
+                        max_jw = bounds.max_jaro_winkler();
+                    }
+                    max_jw >= t - BOUND_SLACK && {
                         if jw.is_nan() {
                             jw = self.jaro_winkler(c, a, b);
                         }
@@ -404,9 +525,8 @@ impl<'a> Comparer<'a> {
     /// Value ids of gathered records `i` and `j` in the column of comparison `k`.
     #[inline(always)]
     pub fn local_values(&self, k: usize, local: &Gathered, i: usize, j: usize) -> (u32, u32) {
-        let stride = self.ds.columns.len();
-        let col = self.comps[k].col;
-        (local.rows[i * stride + col], local.rows[j * stride + col])
+        let values = &local.values[k];
+        (values[i], values[j])
     }
 
     /// Like `level_local` for two present, different values, but gives up
@@ -428,10 +548,7 @@ impl<'a> Comparer<'a> {
             a,
             b,
             || match self.signature_slot[k] {
-                Some(slot) => Bounds::new(
-                    local.signatures[i * self.n_signatures + slot],
-                    local.signatures[j * self.n_signatures + slot],
-                ),
+                Some(slot) => Bounds::new(&local.signatures[slot][i], &local.signatures[slot][j]),
                 None => Bounds::NONE,
             },
             give_up,
@@ -509,7 +626,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Like `pattern`, for records `i` and `j` of a gathered block.
-    #[inline(always)]
+    #[cfg(test)]
     pub fn pattern_local(&self, local: &Gathered, i: usize, j: usize) -> u64 {
         let mut pattern = 0u64;
         for k in 0..self.comps.len() {
@@ -521,7 +638,7 @@ impl<'a> Comparer<'a> {
     /// Value id of gathered record `i` in the column of comparison `k`.
     #[inline]
     pub fn local_value(&self, k: usize, local: &Gathered, i: usize) -> u32 {
-        local.rows[i * self.ds.columns.len() + self.comps[k].col]
+        local.values[k][i]
     }
 
     /// Unpacks a pattern into one level index per comparison.
@@ -553,6 +670,30 @@ impl PatternCounts {
         match self {
             PatternCounts::Dense(v) => v[pattern as usize] += count,
             PatternCounts::Sparse(m) => *m.entry(pattern).or_insert(0) += count,
+        }
+    }
+
+    /// Counts one pair for each of `patterns`, leaving out those flagged in `skip`.
+    #[inline(always)]
+    pub fn add_all(&mut self, patterns: &[u64], skip: Option<&[u8]>) {
+        match (self, skip) {
+            (PatternCounts::Dense(v), None) => {
+                for &p in patterns {
+                    v[p as usize] += 1;
+                }
+            }
+            (counts, None) => {
+                for &p in patterns {
+                    counts.add(p, 1);
+                }
+            }
+            (counts, Some(skip)) => {
+                for (&p, &s) in patterns.iter().zip(skip) {
+                    if s == 0 {
+                        counts.add(p, 1);
+                    }
+                }
+            }
         }
     }
 
@@ -643,6 +784,20 @@ mod tests {
                         filtered_out += (level as usize == settings.comparisons[k].levels.len()) as u32;
                     }
                     assert_eq!(fast.pattern(a, b), fast.pattern_local(&local, a as usize, b as usize));
+                }
+                // The row-at-a-time path must agree as well, with and without a skip mask.
+                let candidates = ds.n - a as usize - 1;
+                let skip: Vec<u8> = (0..candidates).map(|t| (crate::blocking::mix64(a as u64 * 1000 + t as u64) % 3 == 0) as u8).collect();
+                let mut row = vec![0u64; candidates];
+                let mut row_skipping = vec![0u64; candidates];
+                for k in 0..fast.len() {
+                    fast.add_levels_row(k, &local, a as usize, None, &mut row);
+                    fast.add_levels_row(k, &local, a as usize, Some(&skip), &mut row_skipping);
+                }
+                for t in 0..candidates {
+                    let expected = fast.pattern(a, a + 1 + t as u32);
+                    assert_eq!(row[t], expected);
+                    assert!(skip[t] != 0 || row_skipping[t] == expected);
                 }
             }
             assert!(filtered_out > 0);
