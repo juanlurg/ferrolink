@@ -18,22 +18,38 @@ measured against the generator's known duplicates.
 
 | Records | Candidate pairs | Tool | Total time | Peak memory | Pair precision | Pair recall |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| 100,000 | 1.2M | **ferrolink** | **0.6 s** | 0.04 GB | 99.58% | 96.29% |
+| 100,000 | 1.2M | **ferrolink** | **0.3 s** | 0.04 GB | 99.58% | 96.29% |
 | 100,000 | 1.2M | Splink | 13.7 s | 0.44 GB | 99.61% | 96.25% |
-| 1,000,000 | 111.8M | **ferrolink** | **5.5 s** | 0.21 GB | 98.94% | 95.08% |
+| 1,000,000 | 111.8M | **ferrolink** | **2.3 s** | 0.20 GB | 98.94% | 95.08% |
 | 1,000,000 | 111.8M | Splink | 121.8 s | 9.25 GB | 98.99% | 94.66% |
-| 10,000,000 | 216.3M | **ferrolink** | **20.2 s** | 1.71 GB | 98.73% | 88.99% |
+| 10,000,000 | 216.3M | **ferrolink** | **8.9 s** | 1.51 GB | 98.73% | 88.99% |
 | 10,000,000 | 216.3M | Splink | 302.1 s | 11.51 GB | 98.71% | 88.12% |
 
-That is 15-22x faster end to end, on 7-44x less memory. The first two rows use
+That is 34-54x faster end to end, on 8-46x less memory. The first two rows use
 [examples/people.yaml](examples/people.yaml); the 10M row uses the tighter
 blocking of [examples/people_large.yaml](examples/people_large.yaml), which
 trades some recall for far fewer pairs. Splink's memory is capped by DuckDB's
-limit (it spills to disk beyond it). Raw results: [bench/results.jsonl](bench/results.jsonl).
-
-Both tools estimate the same model, so the parameters and the accuracy come out
-the same; the difference is how the pairs are processed. Reproduce with
+limit (it spills to disk beyond it). ferrolink's times are the best of three
+runs of `bench/run.py`; Splink's are single runs. Raw results:
+[bench/results.jsonl](bench/results.jsonl). Reproduce with
 `python bench/run.py WORK_DIR ROWS [--large]` (needs `pip install splink`).
+
+**Read the accuracy columns as "the same", not as a win.** Both tools estimate
+the same model, and given the same parameters they produce the same scores:
+ferrolink reproduces Splink's pairs and match weights exactly from Splink's
+own saved models (see [Working with Splink models](#working-with-splink-models)).
+Splink's lower recall at 1M and 10M in this table comes from one parameter of
+this benchmark setup: with 5 million random pairs, Splink never saw two
+different people share an email, left that level untrained and scored it with
+a built-in default. Scored with a trained value there, Splink's parameters
+give 95.0% and 89.0% recall, the same as ferrolink. Where ferrolink can
+genuinely do better is by spending its speed on looser blocking; see
+[Getting more recall](#getting-more-recall).
+
+The data is synthetic and satisfies the model's independence assumption, which
+flatters both tools. On Splink's `historical_50k` sample (real, messier data)
+with equal settings they agree again: 98.8% precision and 57.4% recall for
+both.
 
 ## Quick start
 
@@ -109,8 +125,14 @@ records, 0.978 at 1M and 0.951 at 10M, against 0.984, 0.972 and 0.946 for
 plain components at the same threshold (and 0.984, 0.974 and 0.944 at the
 default threshold of 0.9). The pairs at or above the cluster threshold are
 kept in memory (16 bytes each) and sorted once: at 10M records (5.6M such
-pairs) that added about 0.4 s and under 0.2 GB. The summary then also
+pairs) that added under a second and under 0.2 GB. The summary then also
 reports `cluster_links` and `cluster_links_refused`.
+
+Treat the penalty as something to tune on your own data. On the synthetic
+benchmark the gain over the best plain threshold is small (0.001-0.003 F1). On
+`historical_50k` it is large with a penalty of 1 (0.899 to 0.925) but a penalty
+of 2 or 3 does worse than plain components. The rule only looks at scored
+pairs, so it works the same on pairs scored with an imported Splink model.
 
 ## Settings
 
@@ -200,6 +222,42 @@ The model assumes comparisons are independent given match status. Columns
 derived from each other (an email built from the name, say) break that and
 inflate scores, exactly as they do in Splink.
 
+**A faster training setting.** After the comparisons themselves, the EM
+sessions are the largest cost of a run, and they rarely need 50 million pairs
+each. `em_max_pairs: 2000000` cut the benchmark runs from 2.0 s to 1.4 s at 1M
+records and from 8.1 s to 6.5 s at 10M, with precision and recall within 0.0001
+of the default. That was measured on synthetic data only, so the default stays
+at 50 million; lower it once you have checked the trained parameters do not
+move on your data. Lowering `u_max_pairs` saves little and makes rare levels
+noisier.
+
+### Getting more recall
+
+A pair that no blocking rule generates can never be found, and on the
+benchmark data that is where most missed matches go (half of them at 1M
+records, three quarters at 10M). Because scoring is cheap, the usual answer is
+more rules rather than a cleverer model:
+
+| Settings | Records | Pairs compared | Time | Precision | Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [people.yaml](examples/people.yaml) | 1M | 111.8M | 2.0 s | 98.94% | 95.08% |
+| [people_recall.yaml](examples/people_recall.yaml) | 1M | 121.1M | 2.5 s | 98.87% | 95.97% |
+| [people_large.yaml](examples/people_large.yaml) | 10M | 216.3M | 7.9 s | 98.73% | 88.99% |
+| [people_large_recall.yaml](examples/people_large_recall.yaml) | 10M | 287.7M | 10.9 s | 98.47% | 91.44% |
+
+(Threshold 0.5; at equal precision the gain is about 0.8 points of recall at
+1M and 2.2 at 10M.) The added rules are tight three-part keys that catch pairs
+whose date of birth, email and a name are all missing or mistyped at once.
+Returns fall off quickly: at 1M records, going on from 121 million to 1.6
+billion pairs adds only another 0.3 points. Two things to keep in mind:
+
+- Keep training on a few broad rules (`em_blocking_rules`) and add the extra
+  rules for prediction only, as the two `_recall` examples do.
+- These rules were picked by looking at which true pairs were being missed, so
+  expect a somewhat smaller gain on fresh data. Without labels, the log line
+  per rule (pairs and largest block) tells you what a rule costs, not what it
+  finds.
+
 ## Working with Splink models
 
 A model trained in Splink can be scored by ferrolink, and the other way round:
@@ -219,8 +277,10 @@ ferrolink export-splink --model model.json --output splink_settings.json
 The aim of an import is the same scores as Splink, not similar ones: on the
 benchmark data at 100k, 1M and 10M records ferrolink keeps the same pairs as
 Splink 5.0.0 with match weights within 1.5e-14, and produces the same
-clusters. Whatever cannot be reproduced exactly is refused with a message
-that says what and why, rather than approximated:
+clusters, in 0.1 s, 1.2 s and 7 s where Splink's predict and cluster steps
+took 1 s, 52 s and 142 s. Whatever cannot be reproduced exactly is refused
+with a message that says what and why, rather than approximated. Only Splink
+5 JSON in the DuckDB dialect has been tested.
 
 - **What converts.** Comparison levels that are an exact match, a
   Levenshtein, Damerau-Levenshtein, Jaro or Jaro-Winkler threshold, an
@@ -235,12 +295,27 @@ that says what and why, rather than approximated:
   email comparisons, term frequencies on fuzzy levels) is rejected with a
   list of the offending levels and rules.
 - **Levels without m/u.** Splink leaves a level's probabilities out of the
-  JSON when training never observed it. `predict` refuses such a model;
-  convert it with `import-splink --missing defaults`, which fills in
-  Splink's built-in defaults by level position. That is what Splink itself
-  uses when it predicts from the saved JSON, so it reproduces Splink's
-  output. `--missing unobserved` uses 1e-6 instead, which is only what the
-  Splink session that trained the model used before saving it.
+  JSON when training never observed it (for example an exact match on a
+  nearly unique column, which random pairs seldom show). `predict` refuses
+  such a model; convert it with `import-splink --missing defaults`, which
+  fills in Splink's built-in defaults by level position. That is what Splink
+  itself scores with, both in the session that trained the model and from
+  the saved JSON, so it reproduces Splink's output. Such a level is
+  effectively untrained in both tools; training it properly (more random
+  pairs in Splink, or training in ferrolink) usually gives better recall.
+  `--missing unobserved` fills with 1e-6 instead and does not reproduce
+  Splink's scores.
+- **Sources.** With `link_only` or `link_and_dedupe`, ferrolink takes each
+  source from its own `--input` file, where Splink can also read it from a
+  `source_dataset` column. An input that has that column is refused; split
+  it into one file per source.
+- **Output.** Pairs come out row for row as in Splink, including which
+  record is `_l` and which is `_r`. Column names are ferrolink's
+  (`unique_id_l`, `unique_id_r`, `gamma_<name>`) whatever the id column or
+  prefixes in the Splink settings, and there are no `bf_`/`tf_`
+  intermediate columns. Clusters are the same groups; a cluster's
+  `cluster_id` is the id of its first record in the input, which equals
+  Splink's label (the smallest id) when ids ascend with row order.
 - **Values as stored.** Imported models set `raw_values: true`. With it,
   ferrolink also checks the data, because some differences cannot be seen in
   the model file:
@@ -265,6 +340,10 @@ that says what and why, rather than approximated:
   express, and warns when the model was trained without `raw_values`: Splink
   will not trim values or treat empty strings as missing, so clean the data
   the same way before using the exported settings.
+
+Not converted yet: starting ferrolink's training from an imported model's
+m and u values. `import-splink --settings-only` gives settings to train from
+scratch.
 
 [bench/splink_parity](bench/splink_parity) has the scripts used to compare
 the two tools pair by pair.
@@ -298,15 +377,21 @@ if it should run automatically.
 Sizing, from the measurements above:
 
 - **Memory**: about 0.2 GB per million records for five compared columns (10M
-  records peaked at 1.7 GB). It does not grow with the number of pairs.
-- **CPU**: roughly 25-45 million candidate pairs per second on 4 vCPUs, and
-  it scales with cores. The number of pairs is decided by your blocking rules;
-  the log prints it per rule before scoring starts.
+  records peaked at 1.5-1.6 GB). It does not grow with the number of pairs.
+- **CPU**: predict scores roughly 60-130 million candidate pairs per second
+  on 4 vCPUs, and the comparison work scales with cores. The number of pairs
+  is decided by your blocking rules; the log prints it per rule before
+  scoring starts. Nothing above 4 cores has been measured.
+- **Instance type**: the binary does not need a CPU-specific build. It runs
+  on any x86-64 or ARM64 (Graviton) machine and picks faster code paths at
+  run time where the CPU has them; a build tuned to one CPU family measured
+  within noise of the portable one. The ARM64 build compiles but has not
+  been run or timed from this repository.
 - **Disk**: S3 inputs and outputs are staged on local disk, so allow for their
   combined size (`ephemeralStorage` in the job definition).
 
-Cost is then simple to estimate: the 10M-record job above uses under a minute
-of 4 vCPUs, i.e. a few hundredths of a vCPU-hour, so the compute bill per run
+Cost is then simple to estimate: the 10M-record job above uses about half a
+minute of CPU time in all, i.e. a few hundredths of a vCPU-hour, so the compute bill per run
 is tiny and container start-up and S3 transfer dominate. Check current Fargate
 Spot or EC2 Spot pricing for your region.
 
@@ -329,7 +414,19 @@ repository; S3 access was tested against a local S3 emulator.
   prefix, length) that proves most non-matching pairs are below every fuzzy
   threshold without reading the strings. Tests check it never changes a result.
 - **Bit-parallel string metrics.** Jaro-Winkler and Levenshtein run on machine
-  words with almost no data-dependent branches.
+  words with almost no data-dependent branches; edit distances of at most 2
+  are settled by a handful of comparisons instead.
+- **Stopping early.** Fewer than 3% of compared pairs end up above the
+  threshold. Predict first bounds a pair's score from integer equality checks
+  alone and drops it if even the best case for the remaining columns cannot
+  reach the threshold; a third or more of the pairs go without any string work. Kept pairs
+  are scored in full, in the original order, so their weights are unchanged.
+- **A row at a time.** A block is laid out column by column and one record is
+  compared against all its partners per comparison, so the per-pair work is a
+  tight loop over neighbouring integers rather than an interpreter per pair.
+- **Parallel load and indexing.** Parquet row groups and columns are decoded
+  and interned in parallel, reusing the file's own dictionaries; block indexes
+  are built with packed parallel sorts.
 - **Balanced parallelism.** Block sizes are heavily skewed; work is cut into
   equal-sized batches that idle threads steal.
 

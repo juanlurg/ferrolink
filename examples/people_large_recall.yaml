@@ -1,0 +1,50 @@
+# people_large.yaml with extra blocking rules: more recall for more time.
+# See "Getting more recall" in the README.
+unique_id: unique_id
+link_type: dedupe_only
+
+# The first four rules are those of people_large.yaml. The last three add
+# about a third more pairs and catch records with a mistyped name or city.
+blocking_rules:
+  - [first_name, surname, {column: dob, prefix: 4}]   # same name, same year of birth
+  - [dob, city]
+  - [dob, surname]
+  - [email]
+  - [{column: first_name, prefix: 1}, {column: surname, prefix: 1}, dob]   # same initials, same date of birth
+  - [{column: first_name, prefix: 3}, {column: surname, prefix: 3}, {column: dob, substr: [5, 5]}]   # month-day
+  - [dob, first_name]
+
+comparisons:
+  - column: first_name
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: surname
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: dob
+    levels:
+      - exact
+      - levenshtein: 1
+      - levenshtein: 2
+  - column: city
+    term_frequency: true
+    levels:
+      - exact
+  - column: email
+    levels:
+      - exact
+      - levenshtein: 2
+
+training:
+  # Train on the four broad rules only; the extra rules are for prediction.
+  em_blocking_rules:
+    - [first_name, surname, {column: dob, prefix: 4}]
+    - [dob, city]
+    - [dob, surname]
+    - [email]

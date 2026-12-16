@@ -109,7 +109,8 @@ enum Command {
     },
     /// Score candidate pairs with a trained model and optionally cluster them.
     Predict {
-        /// Trained model from `train`.
+        /// Trained model from `train`, or a trained model saved by Splink 5
+        /// (DuckDB dialect), which is converted on the fly.
         #[arg(long, short)]
         model: String,
         #[command(flatten)]

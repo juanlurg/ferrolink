@@ -1,0 +1,56 @@
+# people.yaml with extra blocking rules: more recall for a little more time.
+# See "Getting more recall" in the README.
+unique_id: unique_id
+link_type: dedupe_only
+
+# A pair is compared if it agrees on ANY of these rules. The first three are
+# those of people.yaml; the rest are tight three-part rules that catch pairs
+# whose date of birth AND email AND a name are all missing or mistyped. They
+# add about 8% more pairs.
+blocking_rules:
+  - [first_name, surname]
+  - [dob]
+  - [email]
+  - [surname, city, {column: dob, substr: [5, 5]}]                       # month-day
+  - [first_name, city, {column: dob, substr: [5, 5]}]
+  - [{column: first_name, prefix: 3}, {column: surname, prefix: 3}, city]
+  - [{column: first_name, prefix: 3}, {column: surname, prefix: 3}, {column: dob, substr: [5, 5]}]
+  - [surname, city, {column: dob, prefix: 4}]                            # year
+  - [first_name, city, {column: dob, prefix: 4}]
+  - [{column: first_name, prefix: 3}, {column: surname, prefix: 3}, {column: dob, prefix: 4}]
+
+# Levels are tried top to bottom; the first that holds wins.
+comparisons:
+  - column: first_name
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: surname
+    term_frequency: true
+    levels:
+      - exact
+      - jaro_winkler: 0.92
+      - jaro_winkler: 0.8
+  - column: dob
+    levels:
+      - exact
+      - levenshtein: 1
+      - levenshtein: 2
+  - column: city
+    term_frequency: true
+    levels:
+      - exact
+  - column: email
+    levels:
+      - exact
+      - levenshtein: 2
+
+training:
+  u_max_pairs: 5000000
+  # Train on the three broad rules only; the extra rules are for prediction.
+  em_blocking_rules:
+    - [first_name, surname]
+    - [dob]
+    - [email]
