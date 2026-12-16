@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::blocking::{BlockIndex, Gather, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
+use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
 use crate::compare::{Comparer, Gathered, PatternCounts};
 use crate::config::{ComparisonParams, Level, LevelParams, LinkType, Model, Settings, describe_rule};
 use crate::data::Dataset;
@@ -60,10 +60,10 @@ unsafe fn sample_pairs_popcnt(ds: &Dataset, cmp: &Comparer, settings: &Settings,
 
 /// Adds the patterns of one chunk of random record pairs to `h`.
 ///
-/// The pairs are drawn a few hundred at a time and their records copied side
-/// by side first. Random records are scattered all over memory; copies that
-/// do not depend on each other let the CPU overlap the cache misses, and the
-/// comparing can then sweep one comparison at a time over contiguous arrays.
+/// The pairs are drawn a few hundred at a time and compared one comparison
+/// at a time: fetch the column's values for the whole batch, then sweep over
+/// them. Random records are scattered all over memory; in loops this simple
+/// the CPU overlaps the cache misses instead of taking them one by one.
 #[inline(always)]
 fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
     const BATCH: u64 = 256;
@@ -71,7 +71,7 @@ fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: Patter
     let cross_source_only = settings.link_type == LinkType::LinkOnly;
     let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
     let mut records: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
-    let mut local = Gathered::default();
+    let mut values: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
     let mut patterns: Vec<u64> = Vec::with_capacity(BATCH as usize);
     let mut left = pairs;
     while left > 0 {
@@ -86,11 +86,12 @@ fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: Patter
                 records.extend([a.min(b), a.max(b)]);
             }
         }
-        cmp.gather(&records, &mut local);
         patterns.clear();
         patterns.resize(records.len() / 2, 0);
         for k in 0..cmp.len() {
-            cmp.add_levels_pairs(k, &local, &mut patterns);
+            values.clear();
+            cmp.gather_values(k, &records, &mut values);
+            cmp.add_levels_pairs(k, &values, &mut patterns);
         }
         h.add_all(&patterns, None);
     }
