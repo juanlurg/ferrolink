@@ -168,8 +168,12 @@ fn id_array(ids: &Ids, records: impl Iterator<Item = u32>) -> ArrayRef {
 
 pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut IndexCache) -> Result<PredictStats> {
     let settings = &model.settings;
+    let span = crate::timing::span("predict.comparer");
     let cmp = Comparer::new(ds, settings)?;
+    drop(span);
+    let span = crate::timing::span("predict.scorer");
     let scorer = Scorer::new(ds, &cmp, model);
+    drop(span);
     if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
         bail!("the model contains invalid probabilities");
     }
@@ -231,7 +235,11 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
             let mut uf = opts.clusters.as_ref().map(|_| UnionFind { parent: (0..ds.n as u32).collect() });
             let mut kept = 0u64;
             let mut levels = vec![0u8; cmp_ref.len()];
+            let thread_cpu = crate::timing::thread_cpu_seconds;
+            let (mut t_union, mut t_batch, mut t_write) = (0.0, 0.0, 0.0);
+            let cpu_start = thread_cpu();
             for mut rows in rx {
+                let t0 = thread_cpu();
                 if let Some(uf) = &mut uf {
                     for &(a, b, w, _) in &rows {
                         if w >= cluster_weight {
@@ -239,6 +247,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         }
                     }
                 }
+                t_union += thread_cpu() - t0;
+                let t0 = thread_cpu();
                 rows.retain(|r| r.2 >= write_weight);
                 kept += rows.len() as u64;
                 let Some(sink) = &mut sink else { continue };
@@ -273,14 +283,25 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         columns.push(Arc::new(Int8Array::from(g)));
                     }
                 }
-                sink.write(&RecordBatch::try_new(schema.clone(), columns)?)?;
+                let batch = RecordBatch::try_new(schema.clone(), columns)?;
+                t_batch += thread_cpu() - t0;
+                let t0 = thread_cpu();
+                sink.write(&batch)?;
+                t_write += thread_cpu() - t0;
             }
+            let t0 = thread_cpu();
             if let Some(sink) = sink {
                 sink.finish()?;
             }
+            crate::timing::add("predict.writer_thread.union", 0.0, t_union);
+            crate::timing::add("predict.writer_thread.batch", 0.0, t_batch);
+            crate::timing::add("predict.writer_thread.encode", 0.0, t_write);
+            crate::timing::add("predict.writer_thread.finish", 0.0, thread_cpu() - t0);
+            crate::timing::add("predict.writer_thread.total", 0.0, thread_cpu() - cpu_start);
             Ok((kept, uf))
         });
 
+        let span = crate::timing::span("predict.scan");
         for (i, index) in indexes.iter().enumerate() {
             let scan = PairScan {
                 ds,
@@ -315,11 +336,14 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
             }
         }
         drop(tx);
+        drop(span);
+        let _span = crate::timing::span("predict.writer_drain");
         writer.join().expect("writer thread panicked")
     })?;
     stats.pairs_kept = kept;
 
     if let (Some(path), Some(mut uf)) = (&opts.clusters, uf) {
+        let span = crate::timing::span("predict.cluster_roots");
         let roots: Vec<u32> = (0..ds.n as u32).map(|r| uf.find(r)).collect();
         let mut sizes = vec![0u32; ds.n];
         for &r in &roots {
@@ -328,6 +352,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
         stats.clusters = sizes.iter().filter(|&&s| s > 0).count() as u64;
         stats.records_in_multi_record_clusters = sizes.iter().filter(|&&s| s > 1).map(|&s| s as u64).sum();
 
+        drop(span);
+        let _span = crate::timing::span("predict.cluster_write");
         let schema = Arc::new(Schema::new(vec![id_field("unique_id", &ds.ids), id_field("cluster_id", &ds.ids)]));
         let mut sink = Sink::create(path, schema.clone())?;
         for start in (0..ds.n).step_by(1 << 20) {

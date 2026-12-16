@@ -201,7 +201,9 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Result<Model> {
+    let span = crate::timing::span("train.comparer");
     let cmp = Comparer::new(ds, settings)?;
+    drop(span);
     let n_cmp = cmp.len();
     let cfg = &settings.training;
     let all_pairs = total_pairs(ds, settings.link_type);
@@ -210,7 +212,9 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
     }
 
     // --- u: random pairs -------------------------------------------------
+    let span = crate::timing::span("train.u_scan");
     let hist = Hist::new(&cmp, &random_pair_counts(ds, &cmp, settings));
+    drop(span);
     let u = level_shares(&hist, &cmp);
     log!("estimated u from {} random pairs", hist.total() as u64);
 
@@ -250,6 +254,7 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             max_block: settings.max_block_size,
             sample: (rate < 1.0).then_some((rate, cfg.seed)),
         };
+        let span = crate::timing::span("train.em_scan");
         let counts = scan
             .fold(
                 &cmp,
@@ -261,6 +266,8 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
                 },
             )
             .unwrap_or_else(|| PatternCounts::new(cmp.n_patterns));
+        drop(span);
+        let _span = crate::timing::span("train.em_iterate");
         let hist = Hist::new(&cmp, &counts);
         let seen = hist.total();
         if seen == 0.0 {

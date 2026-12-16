@@ -162,7 +162,9 @@ impl<'a> IndexCache<'a> {
         if let Some(index) = self.built.get(&name) {
             return Ok(index.clone());
         }
+        let span = crate::timing::span("index.build");
         let index = Arc::new(BlockIndex::build(self.ds, rule)?);
+        drop(span);
         self.built.insert(name, index.clone());
         Ok(index)
     }

@@ -256,6 +256,7 @@ pub fn load(inputs: &[String], names: &[String], id_column: &str, columns: &[Str
     }
 
     let n = id_arena.len();
+    let _span = crate::timing::span("load.finish");
     if n >= NULL as usize {
         bail!("too many records ({n}); the limit is {}", NULL - 1);
     }
@@ -336,12 +337,17 @@ fn load_parquet(
     // order (one thread per column) so memory stays bounded.
     let groups: Vec<usize> = (0..metadata.metadata().num_row_groups()).collect();
     for wave in groups.chunks(rayon::current_num_threads().max(1)) {
+        let span = crate::timing::span("load.decode");
         let decoded: Vec<Decoded> = wave.par_iter().map(|&g| decode(g)).collect::<Result<_>>()?;
+        drop(span);
+        let span = crate::timing::span("load.ids");
         for (id_values, _) in decoded.iter().flatten() {
             for v in id_values.iter().flatten() {
                 ids.push(v);
             }
         }
+        drop(span);
+        let _span = crate::timing::span("load.intern");
         interners.par_iter_mut().enumerate().for_each(|(c, interner)| {
             for (_, arrays) in decoded.iter().flatten() {
                 interner.ids.reserve(arrays[c].len());

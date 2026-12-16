@@ -9,6 +9,7 @@ mod metrics;
 mod predict;
 mod remote;
 mod sink;
+mod timing;
 mod train;
 
 use std::sync::OnceLock;
@@ -135,8 +136,10 @@ impl Summary {
     /// Runs `f`, recording how long it took under `<stage>_seconds`.
     fn time<T>(&mut self, stage: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let start = Instant::now();
+        let cpu = timing::cpu_seconds();
         let out = f()?;
         self.set(&format!("{stage}_seconds"), (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+        self.set(&format!("{stage}_cpu_seconds"), ((timing::cpu_seconds() - cpu) * 1000.0).round() / 1000.0);
         Ok(out)
     }
 }
@@ -240,6 +243,7 @@ fn main() -> Result<()> {
     }
     summary.time("upload", || staging.finish())?;
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);
+    summary.set("detail", timing::detail());
     println!("{}", serde_json::Value::Object(summary.0));
     Ok(())
 }

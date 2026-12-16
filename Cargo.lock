@@ -612,6 +612,7 @@ dependencies = [
  "csv",
  "futures-util",
  "hashbrown",
+ "libc",
  "object_store",
  "parquet",
  "rayon",
