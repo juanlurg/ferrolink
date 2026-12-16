@@ -11,7 +11,8 @@ use ahash::AHashMap;
 use anyhow::Result;
 use rayon::prelude::*;
 
-use crate::config::{BlockingRule, LinkType};
+use crate::compare::Comparer;
+use crate::config::{BlockingRule, LinkType, Settings};
 use crate::data::{Dataset, NULL};
 
 /// SplitMix64: a tiny, high-quality mixer used for all deterministic sampling.
@@ -323,15 +324,32 @@ fn group_by_key(key: &[u32], n_keys: usize) -> (Vec<u32>, Vec<u32>) {
     (offsets, members)
 }
 
-/// Block indexes built so far, so training and prediction share them.
+/// Block indexes (and the compiled comparisons) built so far, so training
+/// and prediction share them.
 pub struct IndexCache<'a> {
     ds: &'a Dataset,
     built: AHashMap<String, Arc<BlockIndex>>,
+    comparer: Option<(String, Arc<Comparer<'a>>)>,
 }
 
 impl<'a> IndexCache<'a> {
     pub fn new(ds: &'a Dataset) -> IndexCache<'a> {
-        IndexCache { ds, built: AHashMap::new() }
+        IndexCache { ds, built: AHashMap::new(), comparer: None }
+    }
+
+    /// The compiled comparisons of `settings`, built on first use.
+    pub fn comparer(&mut self, settings: &Settings) -> Result<Arc<Comparer<'a>>> {
+        let name = serde_json::to_string(&settings.comparisons)?;
+        if let Some((built, comparer)) = &self.comparer {
+            if *built == name {
+                return Ok(comparer.clone());
+            }
+        }
+        let span = crate::timing::span("comparer.build");
+        let comparer = Arc::new(Comparer::new(self.ds, settings)?);
+        drop(span);
+        self.comparer = Some((name, comparer.clone()));
+        Ok(comparer)
     }
 
     pub fn get(&mut self, rule: &BlockingRule) -> Result<Arc<BlockIndex>> {

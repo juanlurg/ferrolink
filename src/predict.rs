@@ -168,11 +168,10 @@ fn id_array(ids: &Ids, records: impl Iterator<Item = u32>) -> ArrayRef {
 
 pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut IndexCache) -> Result<PredictStats> {
     let settings = &model.settings;
-    let span = crate::timing::span("predict.comparer");
-    let cmp = Comparer::new(ds, settings)?;
-    drop(span);
+    let cmp = cache.comparer(settings)?;
+    let cmp = &*cmp;
     let span = crate::timing::span("predict.scorer");
-    let scorer = Scorer::new(ds, &cmp, model);
+    let scorer = Scorer::new(ds, cmp, model);
     drop(span);
     if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
         bail!("the model contains invalid probabilities");
@@ -229,7 +228,7 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     let (kept, uf) = std::thread::scope(|scope| -> Result<(u64, Option<UnionFind>)> {
         // A single writer thread turns kept pairs into output batches and
         // cluster merges while the worker threads keep comparing.
-        let cmp_ref = &cmp;
+        let cmp_ref = cmp;
         let schema = schema.clone();
         let writer = scope.spawn(move || -> Result<(u64, Option<UnionFind>)> {
             let mut uf = opts.clusters.as_ref().map(|_| UnionFind { parent: (0..ds.n as u32).collect() });
@@ -312,11 +311,11 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 sample: None,
             };
             let last = scan.fold(
-                &cmp,
+                cmp,
                 || Buffer { rows: Vec::new(), compared: 0, tx: tx.clone() },
                 |buf, local, i, j, a, b| {
                     buf.compared += 1;
-                    let (weight, pattern) = scorer.score(&cmp, local, i, j);
+                    let (weight, pattern) = scorer.score(cmp, local, i, j);
                     if weight as f32 >= keep_weight {
                         buf.rows.push((a, b, weight as f32, pattern));
                         if buf.rows.len() >= 16_384 {

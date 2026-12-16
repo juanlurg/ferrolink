@@ -201,9 +201,8 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Result<Model> {
-    let span = crate::timing::span("train.comparer");
-    let cmp = Comparer::new(ds, settings)?;
-    drop(span);
+    let cmp = indexes.comparer(settings)?;
+    let cmp = &*cmp;
     let n_cmp = cmp.len();
     let cfg = &settings.training;
     let all_pairs = total_pairs(ds, settings.link_type);
@@ -213,9 +212,9 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
 
     // --- u: random pairs -------------------------------------------------
     let span = crate::timing::span("train.u_scan");
-    let hist = Hist::new(&cmp, &random_pair_counts(ds, &cmp, settings));
+    let hist = Hist::new(cmp, &random_pair_counts(ds, cmp, settings));
     drop(span);
-    let u = level_shares(&hist, &cmp);
+    let u = level_shares(&hist, cmp);
     log!("estimated u from {} random pairs", hist.total() as u64);
 
     // --- m: one EM session per blocking rule -------------------------------
@@ -257,7 +256,7 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
         let span = crate::timing::span("train.em_scan");
         let counts = scan
             .fold(
-                &cmp,
+                cmp,
                 || PatternCounts::new(cmp.n_patterns),
                 |h, local, i, j, _, _| h.add(cmp.pattern_local(local, i, j), 1),
                 |mut x, y| {
@@ -268,7 +267,7 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             .unwrap_or_else(|| PatternCounts::new(cmp.n_patterns));
         drop(span);
         let _span = crate::timing::span("train.em_iterate");
-        let hist = Hist::new(&cmp, &counts);
+        let hist = Hist::new(cmp, &counts);
         let seen = hist.total();
         if seen == 0.0 {
             log!("EM on [{name}]: skipped, no pairs");
