@@ -131,8 +131,8 @@ enum Command {
         #[arg(long, short)]
         model: Option<String>,
     },
-    /// Convert a Splink settings / saved-model JSON into a ferrolink model
-    /// (or, when it carries no trained parameters, into ferrolink settings).
+    /// Convert a Splink saved-model JSON into a ferrolink model, or with
+    /// --settings-only a Splink settings or saved-model JSON into ferrolink settings.
     ImportSplink {
         /// Splink JSON from `linker.misc.save_model_to_json()` or a settings dict.
         #[arg(long, short)]

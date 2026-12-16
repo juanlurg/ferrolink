@@ -14,6 +14,8 @@ End to end on the benchmark machine (4 vCPU), same binary for every CPU:
 | 1,000,000 | 5.6 s | 2.0 s |
 | 10,000,000 | 19.5 s | 8.0 s |
 
+(Direct `run` commands, best of several, both builds measured alternately.)
+
 - Predict drops a pair as soon as its best possible score cannot reach the
   threshold, and compares one record against all its partners at a time.
 - Edit distances of at most 2 are settled without the general algorithm; all
@@ -37,13 +39,18 @@ over other settings, data and options.
 - `import-splink`, `export-splink`, and `predict --model` accepting a model
   saved by Splink 5 (DuckDB dialect). See "Working with Splink models" in the
   README for what converts and what is refused.
-- Settings: `raw_values`, per-comparison `tf_adjustment_weight`,
+- Settings: `raw_values`, `source_dataset_column`, per-comparison `tf_adjustment_weight`,
   `output_column_name`, `strict_dates`, `invalid_dates_as_null`.
 - `--cluster-size-penalty BITS`: size-aware cluster linking (default 0, plain
   connected components).
 - `examples/people_recall.yaml` and `examples/people_large_recall.yaml`: the
   example settings with extra blocking rules.
-- A `detail` object in the JSON summary with wall and CPU seconds per stage.
+- JSON summary: a `<stage>_cpu_seconds` figure next to each
+  `<stage>_seconds`, a `detail` object with wall and CPU seconds per
+  sub-stage, and `cluster_links` / `cluster_links_refused` when
+  `--cluster-size-penalty` is used.
+- `FERROLINK_NO_LAZY=1` turns off early termination in predict (same output,
+  slower; a debugging aid, like `FERROLINK_NO_POPCNT`).
 - `bench/splink_parity/`: scripts that compare ferrolink with Splink pair by
   pair.
 
@@ -65,6 +72,8 @@ over other settings, data and options.
   `cluster_id` is written as `<source>-__-<id>` when the inputs reuse ids.
 - **`link_only` with a single `--input`** is an error (it used to return no
   pairs).
+- **The example AWS Batch job definition** asks for x86-64 tasks (it asked for
+  ARM64, which has not been run).
 - **Parquet output** writes integer id columns with `DELTA_BINARY_PACKED`
   encoding. pyarrow and DuckDB read it; the clusters file is about a quarter of
   its former size.

@@ -18,15 +18,15 @@ measured against the generator's known duplicates.
 
 | Records | Candidate pairs | Tool | Total time | Peak memory | Pair precision | Pair recall |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| 100,000 | 1.2M | **ferrolink** | **0.3 s** | 0.04 GB | 99.58% | 96.29% |
+| 100,000 | 1.2M | **ferrolink** | **0.24 s** | 0.04 GB | 99.58% | 96.29% |
 | 100,000 | 1.2M | Splink | 13.7 s | 0.44 GB | 99.61% | 96.25% |
-| 1,000,000 | 111.8M | **ferrolink** | **2.3 s** | 0.20 GB | 98.94% | 95.08% |
+| 1,000,000 | 111.8M | **ferrolink** | **2.0 s** | 0.20 GB | 98.94% | 95.08% |
 | 1,000,000 | 111.8M | Splink | 121.8 s | 9.25 GB | 98.99% | 94.66% |
-| 10,000,000 | 216.3M | **ferrolink** | **8.9 s** | 1.51 GB | 98.73% | 88.99% |
+| 10,000,000 | 216.3M | **ferrolink** | **8.2 s** | 1.60 GB | 98.73% | 88.99% |
 | 10,000,000 | 216.3M | Splink | 302.1 s | 11.51 GB | 98.71% | 88.12% |
 
-That is 34-54x faster end to end, on 8-46x less memory. The first two rows use
-[examples/people.yaml](examples/people.yaml); the 10M row uses the tighter
+That is 37-60x faster end to end, on 7-46x less memory. The 100k and 1M rows use
+[examples/people.yaml](examples/people.yaml); the 10M rows use the tighter
 blocking of [examples/people_large.yaml](examples/people_large.yaml), which
 trades some recall for far fewer pairs. Splink's memory is capped by DuckDB's
 limit (it spills to disk beyond it). ferrolink's times are the best of three
@@ -70,7 +70,8 @@ cargo build --release
 
 `pairs.parquet` has `unique_id_l`, `unique_id_r`, `match_weight`,
 `match_probability` (plus one `gamma_<name>` per comparison with `--gammas`,
-and `source_dataset_l/r` when linking several inputs). `<name>` is the
+and `source_dataset_l/r` when linking several inputs, holding each record's
+`--input` argument exactly as given). `<name>` is the
 comparison's `output_column_name` if it has one, otherwise its column; when
 two comparisons would get the same name, the later ones get `_2`, `_3`, ...
 appended. Gamma values follow Splink's numbering: -1 for null, 0 for "else",
@@ -81,7 +82,9 @@ higher for a closer match.
 (`link_only` or `link_and_dedupe`) it also has `source_dataset`, and if the
 inputs reuse each other's ids, `cluster_id` is written as
 `<source_dataset>-__-<unique_id>` of the cluster's first record, because the
-id alone would not say which record is meant.
+id alone would not say which record is meant. With `dedupe_only`, several
+inputs are read as one table and no source column is written, so ids must be
+unique across them.
 
 Use a `.csv` extension on any output to get CSV instead. In Parquet output,
 integer id columns are written with the `DELTA_BINARY_PACKED` encoding
@@ -125,7 +128,7 @@ records, 0.978 at 1M and 0.951 at 10M, against 0.984, 0.972 and 0.946 for
 plain components at the same threshold (and 0.984, 0.974 and 0.944 at the
 default threshold of 0.9). The pairs at or above the cluster threshold are
 kept in memory (16 bytes each) and sorted once: at 10M records (5.6M such
-pairs) that added under a second and under 0.2 GB. The summary then also
+pairs) that added under a second and about 0.2 GB. The summary then also
 reports `cluster_links` and `cluster_links_refused`.
 
 Treat the penalty as something to tune on your own data. On the synthetic
@@ -175,11 +178,17 @@ comparisons:
 training:                     # all optional
   u_max_pairs: 5000000        # random pairs used to estimate u
   em_max_pairs: 50000000      # cap on pairs per EM session
-  em_blocking_rules: [...]    # one EM session per rule (default: blocking_rules)
+  em_blocking_rules: [[first_name, surname], [dob]]   # one EM session per rule
+                              # (default: blocking_rules)
+  em_max_iterations: 25       # EM iterations per session at most
+  em_convergence: 0.0001      # stop a session when no m moves by more than this
+  seed: 1                     # seed for the sampled pairs
   probability_two_random_records_match: 0.0001   # fix the prior, or
   deterministic_rules: [[first_name, surname, dob], [email]]   # ...estimate it
   recall: 0.8                                                  # like Splink does
 ```
+
+(If both forms of the prior are given, as above, the fixed value wins.)
 
 Level types: `exact`, `levenshtein: n`, `damerau_levenshtein: n`, `jaro: t`,
 `jaro_winkler: t`, `abs_diff: x` (numbers), `days_within: n` (ISO dates).
@@ -198,6 +207,9 @@ DuckDB do: no trimming, and an empty string in a Parquet file is a value (an
 empty CSV field is still null, since CSV cannot tell the two apart). This is
 the mode imported Splink models use; see
 [Working with Splink models](#working-with-splink-models) for what it checks.
+`source_dataset_column` (default `source_dataset`) belongs to that mode too:
+it names the column Splink would read each record's source from, and
+`import-splink` sets it for models that link several sources.
 
 With `link_only`, pass `--input` once per dataset; records are only compared
 across datasets, and a single `--input` is an error. A directory counts as
@@ -216,7 +228,10 @@ Training follows Splink's recipe:
    neither is given it is derived from the EM sessions: each session reports
    the share of its pairs that are matches, which is scaled up by the share of
    matches that rule can reach. On the benchmark data this lands within 0.2% of
-   the truth with no tuning; give it explicitly if you know better.
+   the truth with no tuning; give it explicitly if you know better. The
+   automatic estimate needs at least one EM rule made only of whole columns
+   that are also compared with `exact` as their first level; otherwise
+   training stops and asks for one of the explicit forms.
 
 The model assumes comparisons are independent given match status. Columns
 derived from each other (an email built from the name, say) break that and
@@ -307,15 +322,22 @@ with a message that says what and why, rather than approximated. Only Splink
   Splink's scores.
 - **Sources.** With `link_only` or `link_and_dedupe`, ferrolink takes each
   source from its own `--input` file, where Splink can also read it from a
-  `source_dataset` column. An input that has that column is refused; split
-  it into one file per source.
-- **Output.** Pairs come out row for row as in Splink, including which
-  record is `_l` and which is `_r`. Column names are ferrolink's
-  (`unique_id_l`, `unique_id_r`, `gamma_<name>`) whatever the id column or
-  prefixes in the Splink settings, and there are no `bf_`/`tf_`
-  intermediate columns. Clusters are the same groups; a cluster's
+  column. An input that has that column (`source_dataset`, or the name in
+  `source_dataset_column`) is refused; split it into one file per source.
+- **Output.** The same pairs come out as in Splink, with the same record as
+  `_l` and as `_r`; the order of rows in the file is not Splink's. When
+  several inputs are linked, the left record is the one whose source name
+  sorts first, and ferrolink's source name is the `--input` path where
+  Splink's is its table name: give the inputs paths that sort in the order
+  Splink got its tables, or the same pairs come out with `_l` and `_r`
+  swapped. Column names are ferrolink's (`unique_id_l`, `unique_id_r`,
+  `gamma_<name>`) whatever the id column or prefixes in the Splink settings,
+  and there are no `bf_`/`tf_` intermediate columns.
+- **Clusters** are the same groups. With `dedupe_only` a cluster's
   `cluster_id` is the id of its first record in the input, which equals
-  Splink's label (the smallest id) when ids ascend with row order.
+  Splink's label (the smallest id) when ids ascend with row order. When
+  several inputs are linked Splink labels clusters with its own source
+  names, so the labels differ even though the groups do not.
 - **Values as stored.** Imported models set `raw_values: true`. With it,
   ferrolink also checks the data, because some differences cannot be seen in
   the model file:
@@ -343,7 +365,10 @@ with a message that says what and why, rather than approximated. Only Splink
 
 Not converted yet: starting ferrolink's training from an imported model's
 m and u values. `import-splink --settings-only` gives settings to train from
-scratch.
+scratch, with two things kept from the Splink JSON: `raw_values: true`, and
+its `probability_two_random_records_match` as a fixed prior under `training`
+(Splink's default of 0.0001 if the settings were never trained). Delete that
+key to have ferrolink estimate the prior.
 
 [bench/splink_parity](bench/splink_parity) has the scripts used to compare
 the two tools pair by pair.
@@ -371,13 +396,17 @@ The cheapest way to run it is as a one-off container that exists only for the
 job: push the image to ECR and submit it to **AWS Batch on Fargate Spot** (no
 servers to manage, up to 16 vCPU / 120 GB), or on EC2 Spot for bigger machines.
 [deploy/batch-job-definition.json](deploy/batch-job-definition.json) is a job
-definition to start from; trigger it from EventBridge (schedule or S3 upload)
-if it should run automatically.
+definition to start from. It asks for x86-64 tasks, matching an image built
+on an x86-64 machine; for Graviton build the image with
+`--platform linux/arm64` and set `cpuArchitecture` to `ARM64`. Trigger it from
+EventBridge (schedule or S3 upload) if it should run automatically.
 
 Sizing, from the measurements above:
 
-- **Memory**: about 0.2 GB per million records for five compared columns (10M
-  records peaked at 1.5-1.6 GB). It does not grow with the number of pairs.
+- **Memory**: about 0.2 GB per million records for five compared columns and
+  three or four blocking rules (10M records peaked at 1.5-1.6 GB, and at
+  1.85 GB with the seven rules of `people_large_recall.yaml`). It grows with
+  the number of records and of blocking rules, not with the number of pairs.
 - **CPU**: predict scores roughly 60-130 million candidate pairs per second
   on 4 vCPUs, and the comparison work scales with cores. The number of pairs
   is decided by your blocking rules; the log prints it per rule before
@@ -391,7 +420,7 @@ Sizing, from the measurements above:
   combined size (`ephemeralStorage` in the job definition).
 
 Cost is then simple to estimate: the 10M-record job above uses about half a
-minute of CPU time in all, i.e. a few hundredths of a vCPU-hour, so the compute bill per run
+minute of CPU time in all, i.e. about a hundredth of a vCPU-hour, so the compute bill per run
 is tiny and container start-up and S3 transfer dominate. Check current Fargate
 Spot or EC2 Spot pricing for your region.
 
@@ -416,8 +445,8 @@ repository; S3 access was tested against a local S3 emulator.
 - **Bit-parallel string metrics.** Jaro-Winkler and Levenshtein run on machine
   words with almost no data-dependent branches; edit distances of at most 2
   are settled by a handful of comparisons instead.
-- **Stopping early.** Fewer than 3% of compared pairs end up above the
-  threshold. Predict first bounds a pair's score from integer equality checks
+- **Stopping early.** Only a few percent of compared pairs end up above the
+  threshold (0.5% and 2.6% in the 1M and 10M benchmarks). Predict first bounds a pair's score from integer equality checks
   alone and drops it if even the best case for the remaining columns cannot
   reach the threshold; a third or more of the pairs go without any string work. Kept pairs
   are scored in full, in the original order, so their weights are unchanged.

@@ -16,7 +16,7 @@
       { "type": "VCPU", "value": "4" },
       { "type": "MEMORY", "value": "8192" }
     ],
-    "runtimePlatform": { "cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX" },
+    "runtimePlatform": { "cpuArchitecture": "X86_64", "operatingSystemFamily": "LINUX" },
     "ephemeralStorage": { "sizeInGiB": 50 },
     "jobRoleArn": "arn:aws:iam::<account-id>:role/<role-with-s3-read-write-on-the-bucket>",
     "executionRoleArn": "arn:aws:iam::<account-id>:role/ecsTaskExecutionRole",
