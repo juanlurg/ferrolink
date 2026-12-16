@@ -545,6 +545,7 @@ fn import_comparison(
     raw.push(else_raw?);
     let n = raw.len();
     let mut trained = true;
+    let mut untrained_labels: Vec<String> = Vec::new();
     let mut params = Vec::new();
     for (i, (label, m, u)) in raw.into_iter().enumerate() {
         let cv = n - 1 - i;
@@ -569,12 +570,17 @@ fn import_comparison(
         let u = fill(u, "u", du);
         if level_missing {
             trained = false;
-            notes.push(format!(
-                "comparison {name:?}, level {label:?}: m or u probability missing (Splink leaves a level out of the saved \
-                 JSON when training never observed it)"
-            ));
+            untrained_labels.push(label.clone());
         }
         params.push(LevelParams { label, m, u });
+    }
+    if !untrained_labels.is_empty() {
+        notes.push(format!(
+            "comparison {name:?}: {} of {n} levels have no m or u probability ({}); Splink leaves them out of the JSON when \
+             a level is untrained or was never observed in training",
+            untrained_labels.len(),
+            untrained_labels.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
+        ));
     }
     let params = trained.then_some(ComparisonParams { column, levels: params });
     Some((comparison, params))
