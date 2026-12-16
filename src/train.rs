@@ -14,7 +14,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
+use crate::blocking::{BlockIndex, Gather, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
 use crate::compare::{Comparer, Gathered, PatternCounts};
 use crate::config::{ComparisonParams, Level, LevelParams, LinkType, Model, Settings, describe_rule};
 use crate::data::Dataset;
@@ -59,17 +59,36 @@ unsafe fn sample_pairs_popcnt(ds: &Dataset, cmp: &Comparer, settings: &Settings,
 }
 
 /// Adds the patterns of one chunk of random record pairs to `h`.
+///
+/// Random records are scattered all over memory, so fetching them is what
+/// costs here. The pairs are therefore drawn a few hundred at a time and
+/// their records copied side by side first: those copies do not depend on
+/// each other, which lets the CPU overlap the cache misses instead of taking
+/// them one pair at a time.
 #[inline(always)]
 fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
+    const BATCH: u64 = 256;
     let n = ds.n as u64;
     let cross_source_only = settings.link_type == LinkType::LinkOnly;
     let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
-    for _ in 0..pairs {
-        state = mix64(state);
-        let a = ((state >> 32) * n >> 32) as u32;
-        let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
-        if a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]) {
-            h.add(cmp.pattern(a.min(b), a.max(b)), 1);
+    let mut records: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
+    let mut local = Gathered::default();
+    let mut left = pairs;
+    while left > 0 {
+        let take = left.min(BATCH);
+        left -= take;
+        records.clear();
+        for _ in 0..take {
+            state = mix64(state);
+            let a = ((state >> 32) * n >> 32) as u32;
+            let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
+            if a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]) {
+                records.extend([a.min(b), a.max(b)]);
+            }
+        }
+        cmp.gather(&records, &mut local);
+        for t in 0..records.len() / 2 {
+            h.add(cmp.pattern_local(&local, 2 * t, 2 * t + 1), 1);
         }
     }
     h

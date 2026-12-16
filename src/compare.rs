@@ -202,14 +202,20 @@ impl Gather for Comparer<'_> {
             v.clear();
             v.reserve(records.len());
         }
+        // Two passes, each a run of loads that do not depend on one another,
+        // so that cache misses on scattered records overlap.
         for &r in records {
             let row = self.ds.row(r);
-            for (k, c) in self.comps.iter().enumerate() {
-                let id = row[c.col];
-                local.values[k].push(id);
-                if let Some(slot) = self.signature_slot[k] {
-                    local.signatures[slot].push(if id == NULL { Signature::NONE } else { c.signatures[id as usize] });
-                }
+            for (values, c) in local.values.iter_mut().zip(&self.comps) {
+                values.push(row[c.col]);
+            }
+        }
+        for (k, c) in self.comps.iter().enumerate() {
+            if let Some(slot) = self.signature_slot[k] {
+                let signatures = &mut local.signatures[slot];
+                signatures.extend(
+                    local.values[k].iter().map(|&id| if id == NULL { Signature::NONE } else { c.signatures[id as usize] }),
+                );
             }
         }
     }
@@ -626,7 +632,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Like `pattern`, for records `i` and `j` of a gathered block.
-    #[cfg(test)]
+    #[inline(always)]
     pub fn pattern_local(&self, local: &Gathered, i: usize, j: usize) -> u64 {
         let mut pattern = 0u64;
         for k in 0..self.comps.len() {
