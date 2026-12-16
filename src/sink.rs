@@ -19,6 +19,11 @@ use rayon::prelude::*;
 
 /// Rows per Parquet row group.
 pub const ROW_GROUP_ROWS: usize = 1 << 20;
+/// Most threads a Parquet file's column encoders use while rows are streamed
+/// to it. They run besides the worker threads (see `--threads`), so the
+/// number is kept small; the pairs file has four to six columns of which the
+/// two id columns and the two score columns take nearly all the time.
+pub const MAX_ENCODER_THREADS: usize = 4;
 /// Streamed rows are handed to the column encoders this many at a time.
 const ENCODE_ROWS: usize = 1 << 16;
 
@@ -162,7 +167,7 @@ impl Sink {
             }
             let writer = ArrowWriter::try_new(file, schema.clone(), Some(props.build()))?;
             let (writer, factory) = writer.into_serialized_writer()?;
-            let threads = schema.fields().len().min(rayon::current_num_threads()).max(1);
+            let threads = schema.fields().len().min(rayon::current_num_threads()).clamp(1, MAX_ENCODER_THREADS);
             let column_pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
             Ok(Sink::Parquet(Box::new(ParquetSink {
                 writer,

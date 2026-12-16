@@ -42,7 +42,13 @@ pub fn elapsed() -> f64 {
 #[derive(Parser)]
 #[command(version, about = "Fast probabilistic record linkage and deduplication (Fellegi-Sunter model)")]
 struct Cli {
-    /// Worker threads (default: all cores).
+    /// Worker threads (default: all cores) for loading, indexing, training
+    /// and comparing pairs. While pairs are written, one more thread
+    /// collects the results, and for a Parquet --output up to
+    /// min(N, 4, number of output columns) further threads encode its
+    /// columns; so with --threads N up to N + 1 + min(N, 4) threads exist
+    /// and up to N + min(N, 4) can be busy at once. CSV output is written
+    /// by the one collecting thread.
     #[arg(long, global = true)]
     threads: Option<usize>,
     #[command(subcommand)]
