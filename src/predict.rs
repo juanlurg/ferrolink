@@ -487,6 +487,79 @@ fn id_array(ids: &Ids, records: impl Iterator<Item = u32>) -> ArrayRef {
     }
 }
 
+/// Which record of a kept pair is written as `_l`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftRecord {
+    /// The record that comes first in the input (native settings).
+    FirstInInput,
+    /// Splink, `dedupe_only`: the record with the smaller unique id, compared
+    /// in the id column's own type.
+    SmallerId,
+    /// Splink, `link_only` with two sources: the record of the source whose
+    /// name sorts first.
+    SmallerSource,
+    /// Splink, other links: the smaller `source || '-__-' || id`, as text.
+    SmallerKey,
+}
+
+impl LeftRecord {
+    /// With `raw_values` the output is meant to equal Splink's, row for row,
+    /// so pairs are oriented by Splink's rule. The scan yields each pair in
+    /// input order, which is Splink's order only when ids ascend with it.
+    fn of(ds: &Dataset, settings: &crate::config::Settings) -> LeftRecord {
+        if !settings.raw_values {
+            return LeftRecord::FirstInInput;
+        }
+        match settings.link_type {
+            LinkType::DedupeOnly => LeftRecord::SmallerId,
+            LinkType::LinkOnly if ds.source_names.len() == 2 && ds.source_names[0] != ds.source_names[1] => {
+                LeftRecord::SmallerSource
+            }
+            _ => LeftRecord::SmallerKey,
+        }
+    }
+
+    /// True when the pair `(a, b)` must be written as `(b, a)`.
+    fn swaps(self, ds: &Dataset, a: u32, b: u32) -> bool {
+        use std::cmp::Ordering::Greater;
+        let source = |r: u32| ds.source_names[ds.source[r as usize] as usize].as_bytes();
+        match self {
+            LeftRecord::FirstInInput => false,
+            LeftRecord::SmallerId => match &ds.ids {
+                Ids::Int(v) => v[a as usize] > v[b as usize],
+                Ids::Str(ids) => ids.get(a) > ids.get(b),
+            },
+            LeftRecord::SmallerSource => source(a) > source(b),
+            LeftRecord::SmallerKey => {
+                let (mut buf_a, mut buf_b) = ([0u8; 20], [0u8; 20]);
+                let (id_a, id_b) = (id_text(&ds.ids, a, &mut buf_a), id_text(&ds.ids, b, &mut buf_b));
+                let (sa, sb) = (source(a), source(b));
+                let ordering = if sa == sb {
+                    id_a.cmp(id_b)
+                } else {
+                    sa.iter().chain(b"-__-").chain(id_a).cmp(sb.iter().chain(b"-__-").chain(id_b))
+                };
+                ordering == Greater
+            }
+        }
+    }
+}
+
+/// The unique id of `record` as the text SQL's `concat` gives it.
+fn id_text<'a>(ids: &'a Ids, record: u32, buf: &'a mut [u8; 20]) -> &'a [u8] {
+    match ids {
+        Ids::Str(ids) => ids.get(record).as_bytes(),
+        Ids::Int(v) => {
+            use std::io::Write;
+            let mut rest = &mut buf[..];
+            // An i64 has at most 20 characters, sign included.
+            write!(rest, "{}", v[record as usize]).expect("an i64 fits in 20 bytes");
+            let written = 20 - rest.len();
+            &buf[..written]
+        }
+    }
+}
+
 pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut IndexCache) -> Result<PredictStats> {
     let settings = &model.settings;
     let cmp = cache.comparer(settings)?;
@@ -509,6 +582,7 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
         scorer.cut = None;
     }
     let with_sources = settings.link_type != LinkType::DedupeOnly && ds.source_names.len() > 1;
+    let left_record = LeftRecord::of(ds, settings);
 
     let mut fields = vec![id_field("unique_id_l", &ds.ids), id_field("unique_id_r", &ds.ids)];
     if with_sources {
@@ -584,6 +658,14 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 let Some(sink) = &mut sink else { continue };
                 if rows.is_empty() {
                     continue;
+                }
+                if left_record != LeftRecord::FirstInInput {
+                    // Every comparison is symmetric, so only the two ids trade places.
+                    for r in &mut rows {
+                        if left_record.swaps(ds, r.0, r.1) {
+                            std::mem::swap(&mut r.0, &mut r.1);
+                        }
+                    }
                 }
                 let mut columns: Vec<ArrayRef> =
                     vec![id_array(&ds.ids, rows.iter().map(|r| r.0)), id_array(&ds.ids, rows.iter().map(|r| r.1))];

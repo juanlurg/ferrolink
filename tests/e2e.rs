@@ -292,6 +292,92 @@ fn link_models_refuse_an_input_with_a_source_dataset_column() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// With `raw_values` the pair output is meant to equal Splink's row for row,
+/// so `_l` is the record Splink puts on the left: the smaller id for
+/// `dedupe_only`, the smaller `source-__-id` text for links, and the source
+/// that sorts first for a two-source `link_only`. Native settings keep
+/// input order.
+#[test]
+fn raw_values_orient_pairs_as_splink_does() {
+    let dir = workdir("orientation");
+    let data = dir.join("people.csv");
+    run(bin().args(["generate", "--rows", "4000", "--seed", "6", "--output"]).arg(&data));
+    let mut rows = read_csv(&data);
+    // Ids descend in file order, so input order is never Splink's order.
+    rows.reverse();
+    let columns = ["unique_id", "first_name", "surname", "dob", "city", "email"];
+    let write = |name: &str, keep: &dyn Fn(usize) -> bool, id: &dyn Fn(&str) -> String| -> PathBuf {
+        let path = dir.join(name);
+        let mut w = csv::Writer::from_path(&path).unwrap();
+        w.write_record(columns).unwrap();
+        for (_, r) in rows.iter().enumerate().filter(|(i, _)| keep(*i)) {
+            w.write_record(columns.iter().map(|c| if *c == "unique_id" { id(&r[*c]) } else { r[*c].clone() })).unwrap();
+        }
+        path
+    };
+    let plain = |id: &str| id.to_string();
+    let whole = write("whole.csv", &|_| true, &plain);
+    // Unpadded text ids: "p10" sorts before "p9".
+    let text = write("text.csv", &|_| true, &|id| format!("p{id}"));
+    // Named so that the second input given is the one that sorts first.
+    let (b, a) = (write("b.csv", &|i| i % 2 == 0, &plain), write("a.csv", &|i| i % 2 == 1, &plain));
+
+    let settings = |link_type: &str, raw: bool| -> PathBuf {
+        let mut config: serde_json::Value =
+            serde_norway::from_str(&std::fs::read_to_string("examples/people.yaml").unwrap()).unwrap();
+        config["link_type"] = link_type.into();
+        config["raw_values"] = raw.into();
+        let path = dir.join(format!("{link_type}_{raw}.json"));
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    };
+    let pairs = |settings: &Path, inputs: &[&PathBuf]| -> Vec<HashMap<String, String>> {
+        let out = dir.join("pairs.csv");
+        let mut cmd = bin();
+        cmd.args(["run", "--threshold", "0", "--settings"]).arg(settings).arg("--output").arg(&out);
+        for input in inputs {
+            cmd.arg("--input").arg(input);
+        }
+        run(&mut cmd);
+        let rows = read_csv(&out);
+        assert!(rows.len() > 1000, "{} pairs", rows.len());
+        rows
+    };
+    let number = |r: &HashMap<String, String>, side: &str| r[&format!("unique_id_{side}")].parse::<i64>().unwrap();
+    let unordered = |rows: &[HashMap<String, String>]| -> std::collections::BTreeSet<(i64, i64, String)> {
+        rows.iter().map(|r| (number(r, "l").min(number(r, "r")), number(r, "l").max(number(r, "r")), r["match_weight"].clone())).collect()
+    };
+
+    // dedupe_only: the smaller id on the left, as a number or as text.
+    let raw = pairs(&settings("dedupe_only", true), &[&whole]);
+    assert!(raw.iter().all(|r| number(r, "l") < number(r, "r")));
+    let native = pairs(&settings("dedupe_only", false), &[&whole]);
+    assert!(native.iter().all(|r| number(r, "l") > number(r, "r")), "native settings keep input order");
+    // Only the orientation differs (this data has nothing raw_values reads differently).
+    assert_eq!(unordered(&raw), unordered(&native));
+    let by_text = pairs(&settings("dedupe_only", true), &[&text]);
+    assert!(by_text.iter().all(|r| r["unique_id_l"] < r["unique_id_r"]));
+    assert!(by_text.iter().any(|r| r["unique_id_l"][1..].parse::<i64>().unwrap() > r["unique_id_r"][1..].parse::<i64>().unwrap()));
+
+    // link_and_dedupe: the smaller "source-__-id" as text, so 10 comes before 9.
+    let key = |r: &HashMap<String, String>, side: &str| format!("{}-__-{}", r[&format!("source_dataset_{side}")], r[&format!("unique_id_{side}")]);
+    let linked = pairs(&settings("link_and_dedupe", true), &[&b, &a]);
+    assert!(linked.iter().all(|r| key(r, "l") < key(r, "r")));
+    assert!(linked.iter().any(|r| r["source_dataset_l"] == r["source_dataset_r"] && number(r, "l") > number(r, "r")));
+    assert!(linked.iter().any(|r| r["source_dataset_l"] != r["source_dataset_r"]));
+
+    // link_only with two sources: the source that sorts first is on the
+    // left, whichever --input came first.
+    let (a_name, b_name) = (a.to_str().unwrap(), b.to_str().unwrap());
+    for inputs in [[&b, &a], [&a, &b]] {
+        let across = pairs(&settings("link_only", true), &inputs);
+        assert!(across.iter().all(|r| r["source_dataset_l"] == a_name && r["source_dataset_r"] == b_name));
+    }
+    let across = pairs(&settings("link_only", false), &[&b, &a]);
+    assert!(across.iter().all(|r| r["source_dataset_l"] == b_name), "native settings keep input order");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Runs `cmd` like `run`, failing instead of hanging if it does not finish.
 fn run_within(cmd: &mut Command, seconds: u64) -> serde_json::Value {
     let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
