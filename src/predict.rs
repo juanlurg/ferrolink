@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use arrow_array::{ArrayRef, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
-use crate::blocking::{BlockIndex, IndexCache, PairScan};
+use crate::blocking::{BlockIndex, IndexCache, PairScan, PairVisitor};
 use crate::compare::{Comparer, Gathered};
 use crate::config::{LinkType, Model, describe_rule};
 use crate::data::{Dataset, Ids, NULL};
@@ -142,7 +142,7 @@ impl Scorer {
     }
 
     /// Returns `(match weight, pattern)` for records `i` and `j` of a gathered block.
-    #[inline]
+    #[inline(always)]
     fn score(&self, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> (f64, u64) {
         let mut weight = self.prior;
         let mut pattern = 0u64;
@@ -168,7 +168,7 @@ impl Scorer {
     /// and each costly comparison is only resolved as far as needed to tell
     /// whether the pair can still make it. A pair that survives has every
     /// level resolved exactly and gets the same weight as `score` gives it.
-    #[inline]
+    #[inline(always)]
     fn score_lazy(&self, cut: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
         const OPEN: u8 = u8::MAX;
         let n_cmp = self.weights.len();
@@ -252,6 +252,38 @@ impl Buffer {
         if !self.rows.is_empty() {
             // The receiver only disappears if the writer failed; that error is reported there.
             let _ = self.tx.send(std::mem::take(&mut self.rows));
+        }
+    }
+}
+
+/// Scores every pair of a scan and buffers the ones worth keeping.
+struct ScorePairs<'a> {
+    cmp: &'a Comparer<'a>,
+    scorer: &'a Scorer,
+    keep_weight: f32,
+    tx: &'a mpsc::SyncSender<Vec<Scored>>,
+}
+
+impl PairVisitor<Gathered> for ScorePairs<'_> {
+    type State = Buffer;
+
+    fn init(&self) -> Buffer {
+        Buffer { rows: Vec::new(), compared: 0, tx: self.tx.clone() }
+    }
+
+    #[inline(always)]
+    fn visit(&self, buf: &mut Buffer, local: &Gathered, i: usize, j: usize, a: u32, b: u32) {
+        buf.compared += 1;
+        let scored = match self.scorer.cut {
+            Some(cut) => self.scorer.score_lazy(cut, self.cmp, local, i, j),
+            None => Some(self.scorer.score(self.cmp, local, i, j)),
+        };
+        let Some((weight, pattern)) = scored else { return };
+        if weight as f32 >= self.keep_weight {
+            buf.rows.push((a, b, weight as f32, pattern));
+            if buf.rows.len() >= 16_384 {
+                buf.flush();
+            }
         }
     }
 }
@@ -423,29 +455,12 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 max_block: settings.max_block_size,
                 sample: None,
             };
-            let last = scan.fold(
-                &cmp,
-                || Buffer { rows: Vec::new(), compared: 0, tx: tx.clone() },
-                |buf, local, i, j, a, b| {
-                    buf.compared += 1;
-                    let scored = match scorer.cut {
-                        Some(cut) => scorer.score_lazy(cut, &cmp, local, i, j),
-                        None => Some(scorer.score(&cmp, local, i, j)),
-                    };
-                    let Some((weight, pattern)) = scored else { return };
-                    if weight as f32 >= keep_weight {
-                        buf.rows.push((a, b, weight as f32, pattern));
-                        if buf.rows.len() >= 16_384 {
-                            buf.flush();
-                        }
-                    }
-                },
-                |mut x, mut y| {
-                    y.flush();
-                    x.compared += y.compared;
-                    x
-                },
-            );
+            let visitor = ScorePairs { cmp: &cmp, scorer: &scorer, keep_weight, tx: &tx };
+            let last = scan.fold_with(&cmp, &visitor, |mut x, mut y| {
+                y.flush();
+                x.compared += y.compared;
+                x
+            });
             if let Some(mut last) = last {
                 last.flush();
                 stats.pairs_compared += last.compared;

@@ -14,8 +14,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, mix64, total_pairs};
-use crate::compare::{Comparer, PatternCounts};
+use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
+use crate::compare::{Comparer, Gathered, PatternCounts};
 use crate::config::{ComparisonParams, Level, LevelParams, LinkType, Model, Settings, describe_rule};
 use crate::data::Dataset;
 use crate::log;
@@ -51,10 +51,33 @@ impl Hist {
     }
 }
 
+/// `sample_pairs` compiled for CPUs with a population-count instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn sample_pairs_popcnt(ds: &Dataset, cmp: &Comparer, settings: &Settings, h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
+    sample_pairs(ds, cmp, settings, h, chunk, pairs)
+}
+
+/// Adds the patterns of one chunk of random record pairs to `h`.
+#[inline(always)]
+fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
+    let n = ds.n as u64;
+    let cross_source_only = settings.link_type == LinkType::LinkOnly;
+    let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
+    for _ in 0..pairs {
+        state = mix64(state);
+        let a = ((state >> 32) * n >> 32) as u32;
+        let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
+        if a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]) {
+            h.add(cmp.pattern(a.min(b), a.max(b)), 1);
+        }
+    }
+    h
+}
+
 /// Compares random record pairs and counts the patterns. Enumerates every pair
 /// instead when the dataset is small enough.
 fn random_pair_counts(ds: &Dataset, cmp: &Comparer, settings: &Settings) -> PatternCounts {
-    let n = ds.n as u64;
     let cross_source_only = settings.link_type == LinkType::LinkOnly;
     let allowed = |a: u32, b: u32| a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]);
     let target = settings.training.u_max_pairs;
@@ -78,19 +101,16 @@ fn random_pair_counts(ds: &Dataset, cmp: &Comparer, settings: &Settings) -> Patt
             .reduce_with(merge)
     } else {
         const CHUNK: u64 = 1 << 16;
+        let sample_chunk = |h: PatternCounts, chunk: u64| sample_pairs(ds, cmp, settings, h, chunk, CHUNK);
         (0..target.div_ceil(CHUNK))
             .into_par_iter()
-            .fold(empty, |mut h, chunk| {
-                let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
-                for _ in 0..CHUNK {
-                    state = mix64(state);
-                    let a = ((state >> 32) * n >> 32) as u32;
-                    let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
-                    if allowed(a, b) {
-                        h.add(cmp.pattern(a.min(b), a.max(b)), 1);
-                    }
+            .fold(empty, |h, chunk| {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("popcnt") {
+                    // SAFETY: the CPU was just checked for the feature.
+                    return unsafe { sample_pairs_popcnt(ds, cmp, settings, h, chunk, CHUNK) };
                 }
-                h
+                sample_chunk(h, chunk)
             })
             .reduce_with(merge)
     };
@@ -118,6 +138,22 @@ fn level_shares(hist: &Hist, cmp: &Comparer) -> Vec<Vec<f64>> {
         }
     }
     tallies
+}
+
+/// Counts the comparison pattern of every pair of a scan.
+struct CountPatterns<'a>(&'a Comparer<'a>);
+
+impl PairVisitor<Gathered> for CountPatterns<'_> {
+    type State = PatternCounts;
+
+    fn init(&self) -> PatternCounts {
+        PatternCounts::new(self.0.n_patterns)
+    }
+
+    #[inline(always)]
+    fn visit(&self, h: &mut PatternCounts, local: &Gathered, i: usize, j: usize, _: u32, _: u32) {
+        h.add(self.0.pattern_local(local, i, j), 1);
+    }
 }
 
 struct EmOutcome {
@@ -251,15 +287,10 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             sample: (rate < 1.0).then_some((rate, cfg.seed)),
         };
         let counts = scan
-            .fold(
-                &cmp,
-                || PatternCounts::new(cmp.n_patterns),
-                |h, local, i, j, _, _| h.add(cmp.pattern_local(local, i, j), 1),
-                |mut x, y| {
-                    x.merge(y);
-                    x
-                },
-            )
+            .fold_with(&cmp, &CountPatterns(&cmp), |mut x, y| {
+                x.merge(y);
+                x
+            })
             .unwrap_or_else(|| PatternCounts::new(cmp.n_patterns));
         let hist = Hist::new(&cmp, &counts);
         let seen = hist.total();

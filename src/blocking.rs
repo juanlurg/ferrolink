@@ -190,6 +190,43 @@ impl Gather for NoGather {
     fn gather(&self, _: &[u32], _: &mut ()) {}
 }
 
+/// What a scan does with each candidate pair. A trait rather than a closure so
+/// that `visit` can be forced inline into the scan loop, which is compiled
+/// once per supported CPU feature level.
+pub trait PairVisitor<L>: Sync {
+    type State: Send;
+
+    /// A fresh state for one batch of work.
+    fn init(&self) -> Self::State;
+
+    /// Called for records `a < b`, at positions `i`, `j` of `local`.
+    fn visit(&self, state: &mut Self::State, local: &L, i: usize, j: usize, a: u32, b: u32);
+}
+
+/// Adapts a pair of closures to `PairVisitor`.
+struct FnVisitor<I, F> {
+    init: I,
+    visit: F,
+}
+
+impl<L, S, I, F> PairVisitor<L> for FnVisitor<I, F>
+where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, &L, usize, usize, u32, u32) + Sync,
+{
+    type State = S;
+
+    fn init(&self) -> S {
+        (self.init)()
+    }
+
+    #[inline(always)]
+    fn visit(&self, state: &mut S, local: &L, i: usize, j: usize, a: u32, b: u32) {
+        (self.visit)(state, local, i, j, a, b)
+    }
+}
+
 /// A parallel scan over the candidate pairs of one blocking rule.
 pub struct PairScan<'a> {
     pub ds: &'a Dataset,
@@ -275,51 +312,88 @@ impl PairScan<'_> {
         F: Fn(&mut S, &G::Local, usize, usize, u32, u32) + Sync + Send,
         M: Fn(S, S) -> S + Sync + Send,
     {
-        let index = self.index;
-        let cross_source_only = self.link_type == LinkType::LinkOnly;
-        let n_earlier = self.earlier.len();
+        self.fold_with(gather, &FnVisitor { init, visit }, merge)
+    }
 
+    /// Like `fold`, with the per-pair work given as a `PairVisitor`.
+    pub fn fold_with<G, V, M>(&self, gather: &G, visitor: &V, merge: M) -> Option<V::State>
+    where
+        G: Gather,
+        V: PairVisitor<G::Local>,
+        M: Fn(V::State, V::State) -> V::State + Sync + Send,
+    {
         let (units, batch_starts) = self.units();
         batch_starts
             .par_windows(2)
             .with_max_len(1)
             .map(|batch| {
-                let mut state = init();
-                let mut scratch = Scratch::<G::Local>::default();
-                for unit in &units[batch[0]..batch[1]] {
-                    let block = unit.block as usize;
-                    // Records from the unit's first one to the end of the block.
-                    let records = &index.members[(index.offsets[block] + unit.from) as usize..index.offsets[block + 1] as usize];
-                    gather.gather(records, &mut scratch.local);
-                    if n_earlier > 0 {
-                        scratch.earlier_keys.clear();
-                        for &r in records {
-                            scratch.earlier_keys.extend(self.earlier.iter().map(|e| e.key[r as usize]));
-                        }
-                    }
-                    if cross_source_only {
-                        scratch.sources.clear();
-                        scratch.sources.extend(records.iter().map(|&r| self.ds.source[r as usize]));
-                    }
-                    let (keys, sources) = (&scratch.earlier_keys, &scratch.sources);
-
-                    for i in 0..(unit.to - unit.from) as usize {
-                        let keys_i = &keys[i * n_earlier..(i + 1) * n_earlier];
-                        for j in i + 1..records.len() {
-                            if cross_source_only && sources[i] == sources[j] {
-                                continue;
-                            }
-                            let keys_j = &keys[j * n_earlier..(j + 1) * n_earlier];
-                            if keys_i.iter().zip(keys_j).any(|(x, y)| x == y && *x != NULL) {
-                                continue;
-                            }
-                            visit(&mut state, &scratch.local, i, j, records[i], records[j]);
-                        }
-                    }
+                let units = &units[batch[0]..batch[1]];
+                // One portable binary, two copies of the hot loop: the second
+                // is compiled for CPUs with a population-count instruction
+                // (every x86-64 CPU since about 2008) and picked at run time.
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("popcnt") {
+                    // SAFETY: the CPU was just checked for the feature.
+                    return unsafe { self.scan_batch_popcnt(units, gather, visitor) };
                 }
-                state
+                self.scan_batch(units, gather, visitor)
             })
             .reduce_with(merge)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn scan_batch_popcnt<G, V>(&self, units: &[Unit], gather: &G, visitor: &V) -> V::State
+    where
+        G: Gather,
+        V: PairVisitor<G::Local>,
+    {
+        self.scan_batch(units, gather, visitor)
+    }
+
+    #[inline(always)]
+    fn scan_batch<G, V>(&self, units: &[Unit], gather: &G, visitor: &V) -> V::State
+    where
+        G: Gather,
+        V: PairVisitor<G::Local>,
+    {
+        let index = self.index;
+        let cross_source_only = self.link_type == LinkType::LinkOnly;
+        let n_earlier = self.earlier.len();
+        let mut state = visitor.init();
+        let mut scratch = Scratch::<G::Local>::default();
+        for unit in units {
+            let block = unit.block as usize;
+            // Records from the unit's first one to the end of the block.
+            let records = &index.members[(index.offsets[block] + unit.from) as usize..index.offsets[block + 1] as usize];
+            gather.gather(records, &mut scratch.local);
+            if n_earlier > 0 {
+                scratch.earlier_keys.clear();
+                for &r in records {
+                    scratch.earlier_keys.extend(self.earlier.iter().map(|e| e.key[r as usize]));
+                }
+            }
+            if cross_source_only {
+                scratch.sources.clear();
+                scratch.sources.extend(records.iter().map(|&r| self.ds.source[r as usize]));
+            }
+            let (keys, sources) = (&scratch.earlier_keys, &scratch.sources);
+
+            for i in 0..(unit.to - unit.from) as usize {
+                let keys_i = &keys[i * n_earlier..(i + 1) * n_earlier];
+                for j in i + 1..records.len() {
+                    if cross_source_only && sources[i] == sources[j] {
+                        continue;
+                    }
+                    let keys_j = &keys[j * n_earlier..(j + 1) * n_earlier];
+                    if keys_i.iter().zip(keys_j).any(|(x, y)| x == y && *x != NULL) {
+                        continue;
+                    }
+                    visitor.visit(&mut state, &scratch.local, i, j, records[i], records[j]);
+                }
+            }
+        }
+        state
     }
 }
 

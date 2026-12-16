@@ -88,7 +88,7 @@ struct Bounds {
 impl Bounds {
     const NONE: Bounds = Bounds { min_edits: 0, max_jaro: 1.0, max_jaro_winkler: 1.0 };
 
-    #[inline]
+    #[inline(always)]
     fn new(a: Signature, b: Signature) -> Bounds {
         if !(a.usable && b.usable) {
             return Bounds::NONE;
@@ -286,7 +286,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Level index of comparison `k` for two records' rows.
-    #[inline]
+    #[inline(always)]
     pub fn level(&self, k: usize, row_a: &[u32], row_b: &[u32]) -> u8 {
         let c = &self.comps[k];
         let (a, b) = (row_a[c.col], row_b[c.col]);
@@ -300,7 +300,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Like `level`, for records `i` and `j` of a gathered block.
-    #[inline]
+    #[inline(always)]
     pub fn level_local(&self, k: usize, local: &Gathered, i: usize, j: usize) -> u8 {
         let c = &self.comps[k];
         let stride = self.ds.columns.len();
@@ -316,7 +316,7 @@ impl<'a> Comparer<'a> {
 
     /// Level for two value ids; `bounds` is only consulted when the values
     /// are both present and differ.
-    #[inline]
+    #[inline(always)]
     fn level_of(&self, c: &Compiled, a: u32, b: u32, bounds: impl FnOnce() -> Bounds) -> u8 {
         let n = c.levels.len() as u8;
         if a == NULL || b == NULL {
@@ -333,7 +333,7 @@ impl<'a> Comparer<'a> {
     /// level `i` is tested (and before settling on "else", `i == levels.len()`):
     /// when it says that neither level `i` nor any later one is of interest,
     /// the answer is `None` and the remaining metrics are not computed.
-    #[inline]
+    #[inline(always)]
     fn level_of_distinct(
         &self,
         c: &Compiled,
@@ -402,7 +402,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Value ids of gathered records `i` and `j` in the column of comparison `k`.
-    #[inline]
+    #[inline(always)]
     pub fn local_values(&self, k: usize, local: &Gathered, i: usize, j: usize) -> (u32, u32) {
         let stride = self.ds.columns.len();
         let col = self.comps[k].col;
@@ -412,7 +412,7 @@ impl<'a> Comparer<'a> {
     /// Like `level_local` for two present, different values, but gives up
     /// (returns `None`) as soon as `give_up` rules out every remaining level;
     /// see `level_of_distinct`.
-    #[inline]
+    #[inline(always)]
     pub fn level_local_distinct(
         &self,
         k: usize,
@@ -498,7 +498,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// All comparisons' levels packed into one number.
-    #[inline]
+    #[inline(always)]
     pub fn pattern(&self, a: u32, b: u32) -> u64 {
         let (row_a, row_b) = (self.ds.row(a), self.ds.row(b));
         let mut pattern = 0u64;
@@ -509,7 +509,7 @@ impl<'a> Comparer<'a> {
     }
 
     /// Like `pattern`, for records `i` and `j` of a gathered block.
-    #[inline]
+    #[inline(always)]
     pub fn pattern_local(&self, local: &Gathered, i: usize, j: usize) -> u64 {
         let mut pattern = 0u64;
         for k in 0..self.comps.len() {
