@@ -518,3 +518,71 @@ mod timing {
         time("levenshtein<=2 emails", &|| e.iter().map(|(a, b)| levenshtein_bounded_str(std::hint::black_box(a), b, 2) as u64).sum());
     }
 }
+
+#[cfg(test)]
+mod small_distance_random_tests {
+    use super::*;
+    use crate::blocking::mix64;
+
+    /// Random longer strings a few edits apart (lengths up to ~80, so both the
+    /// short and the over-64 paths are hit), bounds 0..=4, against the plain
+    /// dynamic-programming implementation; also the `&str` entry point with
+    /// non-ASCII text.
+    #[test]
+    fn bounded_levenshtein_matches_reference_on_random_edits() {
+        let mut seed = 99u64;
+        let mut next = move |n: u64| {
+            seed = mix64(seed);
+            seed % n
+        };
+        let alphabets: [&[u8]; 3] = [b"ab", b"abcdefgh", b"0123456789-"];
+        let wide: Vec<char> = "aébñüß日本".chars().collect();
+        let mut seen = [0u64; 6];
+        for round in 0..400_000u64 {
+            let alpha = alphabets[(round % 3) as usize];
+            let len = match next(4) {
+                0 => next(4),
+                1 => 5 + next(12),
+                2 => 10,
+                _ => 55 + next(25),
+            } as usize;
+            let a: Vec<u8> = (0..len).map(|_| alpha[next(alpha.len() as u64) as usize]).collect();
+            let mut b = a.clone();
+            for _ in 0..next(5) {
+                let pos = if b.is_empty() { 0 } else { next(b.len() as u64 + 1) as usize };
+                match next(4) {
+                    0 => b.insert(pos.min(b.len()), alpha[next(alpha.len() as u64) as usize]),
+                    1 if !b.is_empty() => {
+                        b.remove(pos.min(b.len() - 1));
+                    }
+                    2 if b.len() >= 2 => {
+                        let p = pos.min(b.len() - 2);
+                        b.swap(p, p + 1);
+                    }
+                    _ if !b.is_empty() => {
+                        let p = pos.min(b.len() - 1);
+                        b[p] = alpha[next(alpha.len() as u64) as usize];
+                    }
+                    _ => {}
+                }
+            }
+            let exact = levenshtein_bounded(&a, &b, 1000);
+            seen[exact.min(5) as usize] += 1;
+            for max in 0..=4 {
+                assert_eq!(levenshtein_bounded_bytes(&a, &b, max), exact.min(max + 1), "{a:?} {b:?} max {max}");
+                assert_eq!(levenshtein_bounded_bytes(&b, &a, max), exact.min(max + 1), "{b:?} {a:?} max {max}");
+            }
+            if round % 8 == 0 {
+                // Same edit script over a non-ASCII alphabet through the &str path.
+                let map = |v: &[u8]| -> String { v.iter().map(|&c| wide[c as usize % wide.len()]).collect() };
+                let (sa, sb) = (map(&a), map(&b));
+                let (ca, cb): (Vec<char>, Vec<char>) = (sa.chars().collect(), sb.chars().collect());
+                let e = levenshtein_bounded(&ca, &cb, 1000);
+                for max in 0..=3 {
+                    assert_eq!(levenshtein_bounded_str(&sa, &sb, max), e.min(max + 1));
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c > 1000), "{seen:?}");
+    }
+}
