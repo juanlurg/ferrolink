@@ -548,6 +548,13 @@ pub fn load(
         source.resize(source.len() + (ids.len() - before), src as u8);
     }
 
+    if raw && info.stored.iter().flatten().any(|(stored, _)| *stored == Stored::Csv) {
+        crate::log!(
+            "note: raw_values with CSV input compares the text of each field. Splink reads CSV through DuckDB, which infers \
+             a type per column, so there 1 and 1.0, or 007 and 7, are the same number and here they are different values. \
+             For scores equal to Splink's, give both tools the same Parquet file"
+        );
+    }
     let _span = crate::timing::span("load.finish");
     let n = ids.len();
     if n >= NULL as usize {
