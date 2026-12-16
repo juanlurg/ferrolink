@@ -152,6 +152,9 @@ pub fn levenshtein_bounded_bytes(a: &[u8], b: &[u8], max: u32) -> u32 {
     if m == 0 {
         return text.len() as u32;
     }
+    if max <= 2 {
+        return small_distance(pattern, text, max);
+    }
     if m > 64 {
         return levenshtein_bounded(pattern, text, max);
     }
@@ -180,6 +183,40 @@ pub fn levenshtein_bounded_bytes(a: &[u8], b: &[u8], max: u32) -> u32 {
         score
     });
     distance.min(max + 1)
+}
+
+/// Levenshtein distance capped at `max + 1` for `max <= 2`, by case analysis
+/// instead of dynamic programming. Expects what `strip_common_affixes` leaves
+/// behind: `short` is not empty and not longer than `long`, at most `max`
+/// shorter, and the two differ in both their first and their last character.
+///
+/// With both ends mismatching, each end needs an edit of its own (unless one
+/// string is a single character), so two edits can only be: both ends
+/// substituted; one end substituted and a character added at the other; or a
+/// character added at each end of the longer string (dropping one end of the
+/// shorter and adding one to the other, when the lengths are equal).
+#[inline]
+fn small_distance(short: &[u8], long: &[u8], max: u32) -> u32 {
+    let (m, n) = (short.len(), long.len());
+    // The first characters differ, so the distance is at least 1.
+    if max == 0 {
+        return 1;
+    }
+    if n == 1 {
+        // One character against another.
+        return 1;
+    }
+    // From here the distance is at least 2: one edit is a single substitution
+    // or insertion, and stripping would have left at most one character.
+    if max == 1 {
+        return 2;
+    }
+    let two = match n - m {
+        0 => short[1..m - 1] == long[1..m - 1] || short[1..] == long[..m - 1] || short[..m - 1] == long[1..],
+        1 => short[..m - 1] == long[1..m] || short[1..] == long[1..m],
+        _ => short == &long[1..m + 1],
+    };
+    if two { 2 } else { 3 }
 }
 
 fn strip_common_affixes<'a, T: PartialEq>(mut a: &'a [T], mut b: &'a [T]) -> (&'a [T], &'a [T]) {
@@ -412,6 +449,41 @@ mod tests {
                 "damerau {a:?} {b:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod small_distance_tests {
+    use super::*;
+
+    /// Every pair of strings up to six characters over a three-letter
+    /// alphabet, against the plain dynamic-programming implementation.
+    #[test]
+    fn bounded_levenshtein_is_exact_for_small_bounds() {
+        let mut words: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut start = 0;
+        for _ in 0..6 {
+            let end = words.len();
+            for i in start..end {
+                for c in b"abc" {
+                    let mut w = words[i].clone();
+                    w.push(*c);
+                    words.push(w);
+                }
+            }
+            start = end;
+        }
+        let mut checked = [0u64; 4];
+        for a in &words {
+            for b in &words {
+                let exact = levenshtein_bounded(a, b, 1000);
+                for max in 0..=3 {
+                    assert_eq!(levenshtein_bounded_bytes(a, b, max), exact.min(max + 1), "{a:?} {b:?} max {max}");
+                }
+                checked[exact.min(3) as usize] += 1;
+            }
+        }
+        assert!(checked.iter().all(|&c| c > 1000), "{checked:?}");
     }
 }
 
