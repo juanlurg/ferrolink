@@ -427,7 +427,7 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
 
     let mut indexes: Vec<Arc<BlockIndex>> = Vec::new();
     for rule in &settings.blocking_rules {
-        let index = cache.get(rule)?;
+        let index = crate::timed("predict_index", || cache.get(rule))?;
         let stats = index.stats(settings.max_block_size);
         log!(
             "blocking on [{}]: {} pairs, largest block {} records{}",
@@ -519,10 +519,12 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 sample: None,
             };
             let visitor = ScorePairs { cmp: &cmp, scorer: &scorer, keep_weight, tx: &tx };
-            let last = scan.fold_with(&cmp, &visitor, |mut x, mut y| {
-                y.flush();
-                x.compared += y.compared;
-                x
+            let last = crate::timed("predict_scan", || {
+                scan.fold_with(&cmp, &visitor, |mut x, mut y| {
+                    y.flush();
+                    x.compared += y.compared;
+                    x
+                })
             });
             if let Some(mut last) = last {
                 last.flush();

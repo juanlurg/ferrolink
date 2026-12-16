@@ -33,6 +33,22 @@ macro_rules! log {
     };
 }
 
+/// Time spent in finer-grained stages, reported in the summary as `<stage>_seconds`.
+static STAGES: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Runs `f`, adding the time it took to `stage`.
+pub fn timed<T>(stage: &'static str, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let out = f();
+    let seconds = start.elapsed().as_secs_f64();
+    let mut stages = STAGES.lock().unwrap();
+    match stages.iter_mut().find(|(name, _)| *name == stage) {
+        Some((_, total)) => *total += seconds,
+        None => stages.push((stage, seconds)),
+    }
+    out
+}
+
 pub fn elapsed() -> f64 {
     START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
@@ -239,6 +255,9 @@ fn main() -> Result<()> {
         }
     }
     summary.time("upload", || staging.finish())?;
+    for (stage, seconds) in STAGES.lock().unwrap().iter() {
+        summary.set(&format!("{stage}_seconds"), (seconds * 1000.0).round() / 1000.0);
+    }
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);
     println!("{}", serde_json::Value::Object(summary.0));
     Ok(())
