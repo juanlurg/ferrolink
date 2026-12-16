@@ -797,12 +797,19 @@ pub fn import(v: &Value, missing: Missing) -> Result<Imported> {
     };
     if link_type != LinkType::DedupeOnly {
         notes.push(
-            "link_type is not dedupe_only: ferrolink takes each source from its own --input file, in place of Splink's \
-             input tables / source_dataset column"
+            "link_type is not dedupe_only: ferrolink takes each source from its own --input file, where Splink takes it \
+             from the input table (or from the source dataset column, so an input that has that column is refused)"
                 .into(),
         );
     }
     let unique_id = root.get("unique_id_column_name").and_then(Value::as_str).unwrap_or("unique_id").to_string();
+    // Splink reads the sources from this column when the input has it; the
+    // name is kept so that such an input can be refused (see `check_raw_input`).
+    let source_dataset_column = root
+        .get("source_dataset_column_name")
+        .and_then(Value::as_str)
+        .filter(|name| link_type != LinkType::DedupeOnly && *name != "source_dataset")
+        .map(String::from);
 
     let mut blocking_rules = Vec::new();
     match root.get("blocking_rules_to_generate_predictions").and_then(Value::as_array) {
@@ -867,6 +874,7 @@ pub fn import(v: &Value, missing: Missing) -> Result<Imported> {
         lowercase: false,
         // Splink compares the stored values as they are.
         raw_values: true,
+        source_dataset_column,
         blocking_rules,
         comparisons,
         max_block_size: None,
@@ -1021,7 +1029,7 @@ pub fn export(model: &Model) -> Result<Value> {
         "em_convergence": s.training.em_convergence,
         "max_iterations": s.training.em_max_iterations,
         "unique_id_column_name": s.unique_id,
-        "source_dataset_column_name": "source_dataset",
+        "source_dataset_column_name": s.source_dataset_column.as_deref().unwrap_or("source_dataset"),
         "blocking_rules_to_generate_predictions": rules,
         "comparisons": comparisons,
     }))

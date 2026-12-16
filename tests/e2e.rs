@@ -204,6 +204,94 @@ fn link_only_compares_across_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Splink reads each record's source from the source-dataset column when the
+/// input has one; ferrolink reads it from the `--input` file. With
+/// `raw_values` (every Splink model) such an input is refused rather than
+/// scored on other pairs than Splink would compare.
+#[test]
+fn link_models_refuse_an_input_with_a_source_dataset_column() {
+    let dir = workdir("source-column");
+    let data = dir.join("people.csv");
+    run(bin().args(["generate", "--rows", "4000", "--seed", "5", "--output"]).arg(&data));
+    let rows = read_csv(&data);
+    let columns = ["unique_id", "first_name", "surname", "dob", "city", "email"];
+    // The two halves, plain and with an extra column holding a source label.
+    let halves = |extra: Option<&str>| -> [PathBuf; 2] {
+        let tag = extra.unwrap_or("plain");
+        let paths = [dir.join(format!("left_{tag}.csv")), dir.join(format!("right_{tag}.csv"))];
+        let mut writers = paths.each_ref().map(|p| csv::Writer::from_path(p).unwrap());
+        for w in &mut writers {
+            w.write_record(columns.iter().copied().chain(extra)).unwrap();
+        }
+        for (i, r) in rows.iter().enumerate() {
+            let label = if i % 4 < 2 { "x" } else { "y" };
+            writers[i % 2].write_record(columns.iter().map(|c| r[*c].as_str()).chain(extra.map(|_| label))).unwrap();
+        }
+        paths
+    };
+    let (plain, with_default, with_grp) = (halves(None), halves(Some("source_dataset")), halves(Some("grp")));
+
+    let write_settings = |name: &str, link_type: &str, raw: bool| -> PathBuf {
+        let mut config: serde_json::Value =
+            serde_norway::from_str(&std::fs::read_to_string("examples/people.yaml").unwrap()).unwrap();
+        config["link_type"] = link_type.into();
+        config["raw_values"] = raw.into();
+        let path = dir.join(name);
+        std::fs::write(&path, config.to_string()).unwrap();
+        path
+    };
+    let export = |settings: &Path, tag: &str| -> (PathBuf, serde_json::Value) {
+        let (model, splink) = (dir.join(format!("model_{tag}.json")), dir.join(format!("splink_{tag}.json")));
+        run(bin().args(["train", "--settings"]).arg(settings).arg("--input").arg(&plain[0]).arg("--input").arg(&plain[1]).arg("--model").arg(&model));
+        run(bin().args(["export-splink", "--model"]).arg(&model).arg("--output").arg(&splink));
+        let value = serde_json::from_str(&std::fs::read_to_string(&splink).unwrap()).unwrap();
+        (splink, value)
+    };
+    let predict = |model: &Path, inputs: &[PathBuf; 2]| -> Command {
+        let mut cmd = bin();
+        cmd.args(["predict", "--model"]).arg(model).arg("--input").arg(&inputs[0]).arg("--input").arg(&inputs[1]);
+        cmd.arg("--output").arg(dir.join("pairs.csv"));
+        cmd
+    };
+
+    for link_type in ["link_only", "link_and_dedupe"] {
+        let (splink, mut value) = export(&write_settings("raw.json", link_type, true), link_type);
+        assert_eq!(value["link_type"], link_type);
+        // Without the column the sources are the files, as in Splink.
+        let summary = run(&mut predict(&splink, &plain));
+        assert!(summary["pairs_kept"].as_u64().unwrap() > 0);
+        let message = fails(&mut predict(&splink, &with_default));
+        assert!(message.contains(link_type) && message.contains("\"source_dataset\"") && message.contains("--input"), "{message}");
+        // The column Splink reads is the one the settings name.
+        run(&mut predict(&splink, &with_grp));
+        value["source_dataset_column_name"] = "grp".into();
+        let renamed = dir.join("splink_grp.json");
+        std::fs::write(&renamed, value.to_string()).unwrap();
+        let message = fails(&mut predict(&renamed, &with_grp));
+        assert!(message.contains("\"grp\""), "{message}");
+        run(&mut predict(&renamed, &with_default));
+        // The name survives a conversion in both directions.
+        let (converted, back) = (dir.join("converted.json"), dir.join("back.json"));
+        run(bin().args(["import-splink", "--model"]).arg(&renamed).arg("--output").arg(&converted));
+        let model: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&converted).unwrap()).unwrap();
+        assert_eq!(model["settings"]["source_dataset_column"], "grp");
+        assert!(fails(&mut predict(&converted, &with_grp)).contains("\"grp\""));
+        run(bin().args(["export-splink", "--model"]).arg(&converted).arg("--output").arg(&back));
+        let back: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&back).unwrap()).unwrap();
+        assert_eq!(back["source_dataset_column_name"], "grp");
+    }
+
+    // dedupe_only never reads the column in Splink, and native values
+    // (raw_values off) make no promise about Splink: both are accepted.
+    let (dedupe, _) = export(&write_settings("dedupe.json", "dedupe_only", true), "dedupe");
+    run(&mut predict(&dedupe, &with_default));
+    let native = write_settings("native.json", "link_only", false);
+    let mut cmd = bin();
+    cmd.args(["run", "--settings"]).arg(&native).arg("--input").arg(&with_default[0]).arg("--input").arg(&with_default[1]);
+    run(cmd.arg("--output").arg(dir.join("pairs.csv")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Runs `cmd` like `run`, failing instead of hanging if it does not finish.
 fn run_within(cmd: &mut Command, seconds: u64) -> serde_json::Value {
     let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();

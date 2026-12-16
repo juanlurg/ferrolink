@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use rayon::prelude::*;
 
 use crate::blocking::Gather;
-use crate::config::{Level, Settings};
+use crate::config::{Level, LinkType, Settings};
 use crate::data::{ByteArena, Dataset, NULL, Stored};
 use crate::metrics;
 
@@ -343,6 +343,22 @@ const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
 /// model file cannot show everything that promise depends on. This refuses
 /// the inputs for which ferrolink would score differently from Splink.
 fn check_raw_input(ds: &Dataset, settings: &Settings) -> Result<()> {
+    // When records are linked across sources, Splink takes each record's
+    // source from the source-dataset column if the input has one, and from
+    // the input table otherwise. ferrolink always uses the --input file.
+    let source_column = settings.source_dataset_column.as_deref().unwrap_or("source_dataset");
+    if settings.link_type != LinkType::DedupeOnly && ds.input_columns.iter().any(|name| name == source_column) {
+        bail!(
+            "link_type is {} and the input has a column {source_column:?}: Splink would take each record's source from that \
+             column, ferrolink takes it from the --input file the record is in, so different pairs would be compared. Drop or \
+             rename {source_column:?} in the input, or split the data into one --input file per source (raw_values is on: \
+             scores are meant to equal Splink's)",
+            match settings.link_type {
+                LinkType::LinkOnly => "link_only",
+                _ => "link_and_dedupe",
+            }
+        );
+    }
     for c in &settings.comparisons {
         let column = &ds.columns[ds.column_index(&c.column)?];
         // Splink reads a `tf_<column>` column of the input in place of the

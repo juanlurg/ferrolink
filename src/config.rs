@@ -199,6 +199,12 @@ pub struct Settings {
     /// a value rather than a missing one (what Splink/DuckDB do).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_values: bool,
+    /// The input column Splink would read each record's source from when
+    /// the link type is not `dedupe_only` (`source_dataset` when absent).
+    /// ferrolink takes the source from the `--input` file, so with
+    /// `raw_values` an input that has this column is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dataset_column: Option<String>,
     pub blocking_rules: Vec<BlockingRule>,
     pub comparisons: Vec<Comparison>,
     /// Skip blocks with more records than this (they are usually junk values
