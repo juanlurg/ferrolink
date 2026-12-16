@@ -326,10 +326,30 @@ impl<'a> Comparer<'a> {
             // Identical values satisfy whatever the first level is.
             return 0;
         }
+        self.level_of_distinct(c, a, b, bounds, |_| false).unwrap_or(n)
+    }
+
+    /// Level for two present, different values. `give_up(i)` is asked before
+    /// level `i` is tested (and before settling on "else", `i == levels.len()`):
+    /// when it says that neither level `i` nor any later one is of interest,
+    /// the answer is `None` and the remaining metrics are not computed.
+    #[inline]
+    fn level_of_distinct(
+        &self,
+        c: &Compiled,
+        a: u32,
+        b: u32,
+        bounds: impl FnOnce() -> Bounds,
+        give_up: impl Fn(usize) -> bool,
+    ) -> Option<u8> {
+        let n = c.levels.len() as u8;
         let bounds = if self.filter { bounds() } else { Bounds::NONE };
         let (mut jaro, mut jw) = (f64::NAN, f64::NAN);
         let (mut lev, mut dl) = (u32::MAX, u32::MAX);
         for (i, level) in c.levels.iter().enumerate() {
+            if give_up(i) {
+                return None;
+            }
             let hit = match *level {
                 Level::Exact => false,
                 Level::Levenshtein(max) => {
@@ -369,10 +389,53 @@ impl<'a> Comparer<'a> {
                 }
             };
             if hit {
-                return i as u8;
+                return Some(i as u8);
             }
         }
-        n
+        if give_up(n as usize) { None } else { Some(n) }
+    }
+
+    /// True when comparison `k` never runs a string metric: its level is
+    /// settled by a few integer or float compares.
+    pub fn is_cheap(&self, k: usize) -> bool {
+        matches!(self.comps[k].text, Text::Unused)
+    }
+
+    /// Value ids of gathered records `i` and `j` in the column of comparison `k`.
+    #[inline]
+    pub fn local_values(&self, k: usize, local: &Gathered, i: usize, j: usize) -> (u32, u32) {
+        let stride = self.ds.columns.len();
+        let col = self.comps[k].col;
+        (local.rows[i * stride + col], local.rows[j * stride + col])
+    }
+
+    /// Like `level_local` for two present, different values, but gives up
+    /// (returns `None`) as soon as `give_up` rules out every remaining level;
+    /// see `level_of_distinct`.
+    #[inline]
+    pub fn level_local_distinct(
+        &self,
+        k: usize,
+        local: &Gathered,
+        i: usize,
+        j: usize,
+        give_up: impl Fn(usize) -> bool,
+    ) -> Option<u8> {
+        let c = &self.comps[k];
+        let (a, b) = self.local_values(k, local, i, j);
+        self.level_of_distinct(
+            c,
+            a,
+            b,
+            || match self.signature_slot[k] {
+                Some(slot) => Bounds::new(
+                    local.signatures[i * self.n_signatures + slot],
+                    local.signatures[j * self.n_signatures + slot],
+                ),
+                None => Bounds::NONE,
+            },
+            give_up,
+        )
     }
 
     /// The two values as one-character-per-byte strings, when the column allows it.

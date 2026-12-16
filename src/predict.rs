@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema};
 use crate::blocking::{BlockIndex, IndexCache, PairScan};
 use crate::compare::{Comparer, Gathered};
 use crate::config::{LinkType, Model, describe_rule};
-use crate::data::{Dataset, Ids};
+use crate::data::{Dataset, Ids, NULL};
 use crate::log;
 use crate::sink::Sink;
 
@@ -46,6 +46,10 @@ fn probability_to_weight(p: f64) -> f64 {
     }
 }
 
+/// Most comparisons a model can have for the lazy scoring path (it keeps the
+/// levels of a pair on the stack).
+const MAX_LAZY: usize = 32;
+
 /// Match weights (log2 Bayes factors) looked up per comparison level, plus
 /// term-frequency adjustments per distinct value.
 struct Scorer {
@@ -55,12 +59,27 @@ struct Scorer {
     /// `tf[k][value id]`: extra weight for an exact match on that value.
     tf: Vec<Option<Vec<f32>>>,
     mults: Vec<u64>,
+    /// Pairs whose weight cannot reach this are dropped without finishing
+    /// their comparisons. Sits a little below the weight the caller keeps
+    /// pairs at, so rounding can never drop a pair the full sum would keep.
+    /// `None` turns lazy scoring off.
+    cut: Option<f64>,
+    /// `best_distinct[k]`: the most comparison `k` can weigh when both values
+    /// are present and differ.
+    best_distinct: Vec<f64>,
+    /// `best_from[k][i]`: the most comparison `k` can weigh at level `i` or
+    /// later (ignoring `exact` levels, which different values cannot hit).
+    best_from: Vec<Vec<f64>>,
+    /// Comparisons settled by integer compares alone, in order.
+    cheap: Vec<usize>,
+    /// Comparisons that may need a string metric, most decisive first.
+    costly: Vec<usize>,
 }
 
 impl Scorer {
-    fn new(ds: &Dataset, cmp: &Comparer, model: &Model) -> Scorer {
-        let mut weights = Vec::new();
-        let mut tf = Vec::new();
+    fn new(ds: &Dataset, cmp: &Comparer, model: &Model, keep_weight: f32) -> Scorer {
+        let mut weights: Vec<Vec<f64>> = Vec::new();
+        let mut tf: Vec<Option<Vec<f32>>> = Vec::new();
         let mut mults = Vec::new();
         let mut mult = 1u64;
         for (k, (params, cfg)) in model.comparisons.iter().zip(&model.settings.comparisons).enumerate() {
@@ -85,7 +104,41 @@ impl Scorer {
                     .collect()
             }));
         }
-        Scorer { prior: probability_to_weight(model.probability_two_random_records_match), weights, tf, mults }
+        let prior = probability_to_weight(model.probability_two_random_records_match);
+
+        // Lazy scoring needs finite numbers to reason about bounds.
+        let finite = prior.is_finite()
+            && weights.iter().flatten().all(|w: &f64| w.is_finite())
+            && tf.iter().flatten().flatten().all(|t: &f32| t.is_finite())
+            && keep_weight.is_finite()
+            && weights.len() <= MAX_LAZY;
+        let keep = keep_weight as f64;
+        let cut = finite.then(|| keep - (1e-3 + keep.abs() * 1e-5));
+
+        let mut best_from: Vec<Vec<f64>> = Vec::new();
+        let mut best_distinct: Vec<f64> = Vec::new();
+        for (w, cfg) in weights.iter().zip(&model.settings.comparisons) {
+            let n = cfg.levels.len();
+            // `w[n]` is "else"; `w[n + 1]` (null) plays no part here.
+            let mut best = vec![f64::NEG_INFINITY; n + 1];
+            let mut running = f64::NEG_INFINITY;
+            for i in (0..=n).rev() {
+                let reachable = i == n || cfg.levels[i] != crate::config::Level::Exact;
+                if reachable {
+                    running = running.max(w[i]);
+                }
+                best[i] = running;
+            }
+            best_distinct.push(best[0]);
+            best_from.push(best);
+        }
+        let cheap: Vec<usize> = (0..weights.len()).filter(|&k| cmp.is_cheap(k)).collect();
+        let mut costly: Vec<usize> = (0..weights.len()).filter(|&k| !cmp.is_cheap(k)).collect();
+        // Settle first the comparison whose outcome moves the weight most: a
+        // miss there is the likeliest to rule the pair out.
+        let swing = |k: usize| best_distinct[k] - weights[k][weights[k].len() - 2];
+        costly.sort_by(|&x, &y| swing(y).total_cmp(&swing(x)).then(x.cmp(&y)));
+        Scorer { prior, weights, tf, mults, cut, best_distinct, best_from, cheap, costly }
     }
 
     /// Returns `(match weight, pattern)` for records `i` and `j` of a gathered block.
@@ -104,6 +157,83 @@ impl Scorer {
             }
         }
         (weight, pattern)
+    }
+
+    /// Like `score`, but `None` for a pair whose weight is certain to fall
+    /// short of `cut`, found out with as few string comparisons as possible.
+    ///
+    /// The cheap part of every comparison (null? same value?) is done first.
+    /// What is left open is then bounded from above by each comparison's best
+    /// remaining level; a pair that cannot reach the cut even so is dropped,
+    /// and each costly comparison is only resolved as far as needed to tell
+    /// whether the pair can still make it. A pair that survives has every
+    /// level resolved exactly and gets the same weight as `score` gives it.
+    #[inline]
+    fn score_lazy(&self, cut: f64, cmp: &Comparer, local: &Gathered, i: usize, j: usize) -> Option<(f64, u64)> {
+        const OPEN: u8 = u8::MAX;
+        let n_cmp = self.weights.len();
+        let mut levels = [0u8; MAX_LAZY];
+        // Upper bound on the pair's weight given what is known so far.
+        let mut bound = self.prior;
+        for &k in &self.cheap {
+            let level = cmp.level_local(k, local, i, j);
+            levels[k] = level;
+            bound += self.weights[k][level as usize];
+            if level == 0 {
+                if let Some(tf) = &self.tf[k] {
+                    bound += tf[cmp.local_value(k, local, i) as usize] as f64;
+                }
+            }
+        }
+        let mut open = 0usize;
+        for &k in &self.costly {
+            let (a, b) = cmp.local_values(k, local, i, j);
+            if a == NULL || b == NULL {
+                levels[k] = self.weights[k].len() as u8 - 1;
+            } else if a == b {
+                levels[k] = 0;
+                bound += self.weights[k][0];
+                if let Some(tf) = &self.tf[k] {
+                    bound += tf[a as usize] as f64;
+                }
+            } else {
+                levels[k] = OPEN;
+                bound += self.best_distinct[k];
+                open += 1;
+            }
+        }
+        if bound < cut {
+            return None;
+        }
+        if open > 0 {
+            for &k in &self.costly {
+                if levels[k] != OPEN {
+                    continue;
+                }
+                // What this comparison must contribute for the pair to make
+                // the cut if every other open comparison does its best.
+                let needed = cut - (bound - self.best_distinct[k]);
+                let best_from = &self.best_from[k];
+                let level = cmp.level_local_distinct(k, local, i, j, |level| best_from[level] < needed)?;
+                levels[k] = level;
+                bound += self.weights[k][level as usize] - self.best_distinct[k];
+            }
+        }
+        // Everything is known: add up in the same order as `score` does, so
+        // the result is bit-for-bit the same.
+        let mut weight = self.prior;
+        let mut pattern = 0u64;
+        for k in 0..n_cmp {
+            let level = levels[k];
+            weight += self.weights[k][level as usize];
+            pattern += level as u64 * self.mults[k];
+            if level == 0 {
+                if let Some(tf) = &self.tf[k] {
+                    weight += tf[cmp.local_value(k, local, i) as usize] as f64;
+                }
+            }
+        }
+        Some((weight, pattern))
     }
 }
 
@@ -169,10 +299,6 @@ fn id_array(ids: &Ids, records: impl Iterator<Item = u32>) -> ArrayRef {
 pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut IndexCache) -> Result<PredictStats> {
     let settings = &model.settings;
     let cmp = Comparer::new(ds, settings)?;
-    let scorer = Scorer::new(ds, &cmp, model);
-    if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
-        bail!("the model contains invalid probabilities");
-    }
     let write_weight = probability_to_weight(opts.threshold) as f32;
     let cluster_weight = probability_to_weight(opts.cluster_threshold) as f32;
     // Workers pass on every pair the writer or the clustering needs.
@@ -181,6 +307,13 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
         (None, Some(_)) => cluster_weight,
         _ => write_weight,
     };
+    let mut scorer = Scorer::new(ds, &cmp, model, keep_weight);
+    if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
+        bail!("the model contains invalid probabilities");
+    }
+    if std::env::var_os("FERROLINK_NO_LAZY").is_some() {
+        scorer.cut = None;
+    }
     let with_sources = settings.link_type != LinkType::DedupeOnly && ds.source_names.len() > 1;
 
     let mut fields = vec![id_field("unique_id_l", &ds.ids), id_field("unique_id_r", &ds.ids)];
@@ -295,7 +428,11 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 || Buffer { rows: Vec::new(), compared: 0, tx: tx.clone() },
                 |buf, local, i, j, a, b| {
                     buf.compared += 1;
-                    let (weight, pattern) = scorer.score(&cmp, local, i, j);
+                    let scored = match scorer.cut {
+                        Some(cut) => scorer.score_lazy(cut, &cmp, local, i, j),
+                        None => Some(scorer.score(&cmp, local, i, j)),
+                    };
+                    let Some((weight, pattern)) = scored else { return };
                     if weight as f32 >= keep_weight {
                         buf.rows.push((a, b, weight as f32, pattern));
                         if buf.rows.len() >= 16_384 {
@@ -344,4 +481,121 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
         sink.finish()?;
     }
     Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocking::{Gather, mix64};
+    use crate::config::{ComparisonParams, LevelParams, Settings};
+
+    /// Lazy scoring is an optimisation only: for every keep weight, every pair
+    /// the full score keeps must come out with the same weight and pattern,
+    /// and no other pair may be kept.
+    #[test]
+    fn lazy_scoring_keeps_exactly_the_same_pairs() {
+        let mut seed = 11u64;
+        let mut next = move |n: u64| {
+            seed = mix64(seed);
+            seed % n
+        };
+        let alphabet = ['a', 'b', 'c', 'd', 'e', '1', '2'];
+        let word = |next: &mut dyn FnMut(u64) -> u64| -> Option<String> {
+            (next(7) != 0).then(|| (0..1 + next(6)).map(|_| alphabet[next(7) as usize]).collect())
+        };
+        let names = ["a", "b", "c", "d"];
+        let table: Vec<Vec<Option<String>>> = (0..260)
+            .map(|_| {
+                let w = word(&mut next);
+                // Columns share values so exact agreement is common.
+                vec![w.clone(), if next(2) == 0 { w.clone() } else { word(&mut next) }, word(&mut next), Some(format!("{}", next(40)))]
+            })
+            .collect();
+        let ds = Dataset::from_table(&names, &table, &vec![0; table.len()]);
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "blocking_rules": [["a"]],
+            "comparisons": [
+                {"column": "a", "term_frequency": true, "levels": ["exact", {"jaro_winkler": 0.9}, {"jaro_winkler": 0.7}]},
+                {"column": "b", "levels": [{"levenshtein": 1}, {"levenshtein": 2}, {"jaro": 0.6}]},
+                {"column": "c", "term_frequency": true, "levels": ["exact", {"damerau_levenshtein": 1}, {"levenshtein": 3}]},
+                {"column": "d", "levels": ["exact", {"abs_diff": 3.0}]},
+            ],
+        }))
+        .unwrap();
+        let cmp = Comparer::new(&ds, &settings).unwrap();
+        let everyone: Vec<u32> = (0..ds.n as u32).collect();
+        let mut local = Gathered::default();
+        cmp.gather(&everyone, &mut local);
+
+        let (mut total_kept, mut total_dropped_early, mut both) = (0u64, 0u64, 0u32);
+        for round in 0..12 {
+            // Random parameters; weights need not fall with the level index.
+            let comparisons = settings
+                .comparisons
+                .iter()
+                .map(|c| ComparisonParams {
+                    column: c.column.clone(),
+                    levels: (0..=c.levels.len())
+                        .map(|_| LevelParams {
+                            label: String::new(),
+                            m: (1 + next(1000)) as f64 / 1000.0,
+                            u: (1 + next(1000)) as f64 / 1000.0,
+                        })
+                        .collect(),
+                })
+                .collect();
+            let model = Model {
+                probability_two_random_records_match: [1e-6, 1e-3, 0.3][round % 3],
+                comparisons,
+                settings: settings.clone(),
+            };
+            for keep in [-30.0f32, -8.0, -2.5, 0.0, 3.17, 9.0, 25.0] {
+                let scorer = Scorer::new(&ds, &cmp, &model, keep);
+                let cut = scorer.cut.expect("finite model");
+                let (mut kept, mut dropped_early) = (0u64, 0u64);
+                for i in 0..ds.n {
+                    for j in i + 1..ds.n {
+                        let (weight, pattern) = scorer.score(&cmp, &local, i, j);
+                        let lazy = scorer.score_lazy(cut, &cmp, &local, i, j);
+                        if weight as f32 >= keep {
+                            kept += 1;
+                            let (lazy_weight, lazy_pattern) = lazy.expect("a kept pair was dropped");
+                            assert_eq!(lazy_weight.to_bits(), weight.to_bits());
+                            assert_eq!(lazy_pattern, pattern);
+                        } else if let Some((lazy_weight, lazy_pattern)) = lazy {
+                            assert_eq!(lazy_weight.to_bits(), weight.to_bits());
+                            assert_eq!(lazy_pattern, pattern);
+                        } else {
+                            dropped_early += 1;
+                        }
+                    }
+                }
+                total_kept += kept;
+                total_dropped_early += dropped_early;
+                both += (kept > 0 && dropped_early > 0) as u32;
+            }
+        }
+        // Guard against a vacuous test.
+        assert!(total_kept > 10_000 && total_dropped_early > 10_000, "{total_kept} kept, {total_dropped_early} dropped early");
+        assert!(both >= 20, "only {both} cases both kept and dropped pairs");
+    }
+
+    /// Infinite weights (a level with m or u of zero) switch lazy scoring off.
+    #[test]
+    fn lazy_scoring_is_off_for_infinite_weights() {
+        let ds = Dataset::from_values("v", &["a".to_string(), "b".to_string()]);
+        let settings: Settings =
+            serde_json::from_value(serde_json::json!({"blocking_rules": [["v"]], "comparisons": [{"column": "v", "levels": ["exact"]}]}))
+                .unwrap();
+        let cmp = Comparer::new(&ds, &settings).unwrap();
+        let level = |m: f64, u: f64| LevelParams { label: String::new(), m, u };
+        let model = |m: f64| Model {
+            probability_two_random_records_match: 0.01,
+            comparisons: vec![ComparisonParams { column: "v".into(), levels: vec![level(m, 0.1), level(0.1, 0.9)] }],
+            settings: settings.clone(),
+        };
+        assert!(Scorer::new(&ds, &cmp, &model(0.9), 0.0).cut.is_some());
+        assert!(Scorer::new(&ds, &cmp, &model(0.0), 0.0).cut.is_none());
+        assert!(Scorer::new(&ds, &cmp, &model(0.9), f32::NEG_INFINITY).cut.is_none());
+    }
 }
