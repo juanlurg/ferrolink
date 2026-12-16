@@ -53,10 +53,23 @@ cargo build --release
 ```
 
 `pairs.parquet` has `unique_id_l`, `unique_id_r`, `match_weight`,
-`match_probability` (plus `gamma_<column>` with `--gammas`, and
-`source_dataset_l/r` when linking several inputs). `clusters.parquet` has one
-row per input record: `unique_id`, `cluster_id` (the id of the cluster's first
-record). Use a `.csv` extension on any output to get CSV instead.
+`match_probability` (plus one `gamma_<name>` per comparison with `--gammas`,
+and `source_dataset_l/r` when linking several inputs). `<name>` is the
+comparison's `output_column_name` if it has one, otherwise its column; when
+two comparisons would get the same name, the later ones get `_2`, `_3`, ...
+appended. Gamma values follow Splink's numbering: -1 for null, 0 for "else",
+higher for a closer match.
+
+`clusters.parquet` has one row per input record: `unique_id`, `cluster_id`
+(the id of the cluster's first record). When several inputs are linked
+(`link_only` or `link_and_dedupe`) it also has `source_dataset`, and if the
+inputs reuse each other's ids, `cluster_id` is written as
+`<source_dataset>-__-<unique_id>` of the cluster's first record, because the
+id alone would not say which record is meant.
+
+Use a `.csv` extension on any output to get CSV instead. In Parquet output,
+integer id columns are written with the `DELTA_BINARY_PACKED` encoding
+(pyarrow and DuckDB read it; very old Parquet readers may not).
 
 Commands:
 
@@ -66,11 +79,38 @@ Commands:
 | `train` | Estimate the parameters and save a model (JSON, readable and editable). |
 | `predict` | Score and cluster with a saved model, e.g. a model trained on a sample. |
 | `generate` | Write synthetic test data with a ground-truth `cluster` column. |
+| `import-splink` | Convert a Splink settings or saved-model JSON into a ferrolink model or settings. |
+| `export-splink` | Convert a ferrolink model into Splink settings JSON (DuckDB dialect). |
 
 Useful flags: `--threshold 0.5` (minimum match probability to write),
 `--cluster-threshold 0.9` (pairs at or above this are merged into a cluster),
-`--threads N`. Progress goes to stderr; a one-line JSON summary with stage
-timings and counts goes to stdout.
+`--cluster-size-penalty BITS` (see [Clustering](#clustering)), `--threads N`.
+Progress goes to stderr; a one-line JSON summary with stage timings and counts
+goes to stdout (CPU figures are measured on Unix only and read 0 elsewhere).
+
+`--threads N` sets the worker threads for loading, indexing, training and
+comparing pairs. While pairs are compared, one more thread collects the
+results, and for a Parquet `--output` it hands the encoding of the columns to
+up to min(N, 4, number of output columns) further threads, waiting while they
+work. So up to N + min(N, 4) threads compute at the same time (with
+`--threads 1` and Parquet output: two).
+
+### Clustering
+
+By default a cluster is a connected component: every pair at or above
+`--cluster-threshold` merges the groups its two records are in. One borderline
+pair can then chain two large groups together. `--cluster-size-penalty BITS`
+makes that harder: pairs are applied strongest first, and a pair joins groups
+A and B only if its match weight is at least the `--cluster-threshold` weight
+plus `BITS * log2(|A| * |B|)`. 0 (the default) is plain connected components;
+1 together with `--cluster-threshold 0.5` is a good starting point. On the
+benchmark data that setting gives a pairwise cluster F1 of 0.987 at 100k
+records, 0.978 at 1M and 0.951 at 10M, against 0.984, 0.972 and 0.946 for
+plain components at the same threshold (and 0.984, 0.974 and 0.944 at the
+default threshold of 0.9). The pairs at or above the cluster threshold are
+kept in memory (16 bytes each) and sorted once: at 10M records (5.6M such
+pairs) that added about 0.4 s and under 0.2 GB. The summary then also
+reports `cluster_links` and `cluster_links_refused`.
 
 ## Settings
 
@@ -80,6 +120,7 @@ A YAML (or JSON) file; see [examples/people.yaml](examples/people.yaml).
 unique_id: unique_id          # id column (default "unique_id")
 link_type: dedupe_only        # dedupe_only | link_only | link_and_dedupe
 lowercase: false              # lowercase every value on load
+raw_values: false             # compare values exactly as stored (see below)
 max_block_size: 50000         # optional: skip blocks bigger than this
 
 # Candidate pairs: records that agree on ANY rule. A rule is a list of key
@@ -96,6 +137,9 @@ blocking_rules:
 comparisons:
   - column: first_name
     term_frequency: true      # exact matches on rare values count for more
+    tf_adjustment_weight: 1   # optional: scales that adjustment (default 1)
+    tf_minimum_u_value: 0.001 # optional: floor for a value's frequency
+    output_column_name: fname # optional: name of its gamma column
     levels:
       - exact
       - jaro_winkler: 0.92    # similarity >= 0.92
@@ -117,9 +161,25 @@ training:                     # all optional
 
 Level types: `exact`, `levenshtein: n`, `damerau_levenshtein: n`, `jaro: t`,
 `jaro_winkler: t`, `abs_diff: x` (numbers), `days_within: n` (ISO dates).
+Two records holding the same value land on the comparison's first level.
 
-Values are trimmed, and empty strings are treated as null. With `link_only`,
-pass `--input` once per dataset; records are only compared across datasets.
+For `days_within`, a comparison can set `strict_dates: true` to read dates
+exactly as DuckDB's `try_strptime(value, '%Y-%m-%d')` does (a real calendar
+date; surrounding whitespace and unpadded month or day allowed), and with it
+`invalid_dates_as_null: true` so that a value that is not a date counts as
+missing for that comparison. `strict_dates` cannot be combined with
+`abs_diff`.
+
+Values are trimmed, and empty strings are treated as null. With
+`raw_values: true` they are compared exactly as stored instead, as Splink and
+DuckDB do: no trimming, and an empty string in a Parquet file is a value (an
+empty CSV field is still null, since CSV cannot tell the two apart). This is
+the mode imported Splink models use; see
+[Working with Splink models](#working-with-splink-models) for what it checks.
+
+With `link_only`, pass `--input` once per dataset; records are only compared
+across datasets, and a single `--input` is an error. A directory counts as
+one dataset.
 
 ### Training
 
@@ -139,6 +199,75 @@ Training follows Splink's recipe:
 The model assumes comparisons are independent given match status. Columns
 derived from each other (an email built from the name, say) break that and
 inflate scores, exactly as they do in Splink.
+
+## Working with Splink models
+
+A model trained in Splink can be scored by ferrolink, and the other way round:
+
+```sh
+# Score with a model saved by Splink's linker.misc.save_model_to_json()
+ferrolink predict --model splink_model.json --input people.parquet --output pairs.parquet
+
+# Or convert first: to a ferrolink model, or to settings to train with ferrolink
+ferrolink import-splink --model splink_model.json --output model.json
+ferrolink import-splink --model splink_settings.json --output settings.json --settings-only
+
+# A ferrolink model as Splink settings (DuckDB dialect)
+ferrolink export-splink --model model.json --output splink_settings.json
+```
+
+The aim of an import is the same scores as Splink, not similar ones: on the
+benchmark data at 100k, 1M and 10M records ferrolink keeps the same pairs as
+Splink 5.0.0 with match weights within 1.5e-14, and produces the same
+clusters. Whatever cannot be reproduced exactly is refused with a message
+that says what and why, rather than approximated:
+
+- **What converts.** Comparison levels that are an exact match, a
+  Levenshtein, Damerau-Levenshtein, Jaro or Jaro-Winkler threshold, an
+  absolute difference, or a date difference on text dates (as written by
+  `ExactMatch`, `LevenshteinAtThresholds`, `JaroWinklerAtThresholds`,
+  `NameComparison`, `DateOfBirthComparison(input_is_string=True)` and the
+  matching level classes); term-frequency adjustments on an exact first
+  level, with `tf_adjustment_weight` and `tf_minimum_u_value`; blocking rules
+  that are equalities of columns or of `SUBSTRING(column, start, length)`
+  with a start of 1 or more, joined by `AND`; all three link types. Other
+  SQL (custom conditions, `And`/`Or` levels, Jaccard, array, geographic or
+  email comparisons, term frequencies on fuzzy levels) is rejected with a
+  list of the offending levels and rules.
+- **Levels without m/u.** Splink leaves a level's probabilities out of the
+  JSON when training never observed it. `predict` refuses such a model;
+  convert it with `import-splink --missing defaults`, which fills in
+  Splink's built-in defaults by level position. That is what Splink itself
+  uses when it predicts from the saved JSON, so it reproduces Splink's
+  output. `--missing unobserved` uses 1e-6 instead, which is only what the
+  Splink session that trained the model used before saving it.
+- **Values as stored.** Imported models set `raw_values: true`. With it,
+  ferrolink also checks the data, because some differences cannot be seen in
+  the model file:
+  - `abs_diff` levels need a signed integer or DOUBLE column in Parquet (or
+    numbers in CSV). FLOAT, DECIMAL and DATE columns are refused: Splink
+    subtracts in the column's own type and pairs on a threshold would differ.
+  - If a comparison's first level is a Jaro or Jaro-Winkler threshold, a date
+    difference without `invalid_dates_as_null`, or an absolute difference,
+    the column must not hold a value that fails that level against itself in
+    SQL (an empty string, a text that is not a date, an infinity). Put an
+    exact match level first to avoid the restriction.
+  - An input that has its own `tf_<column>` column for a comparison with
+    term frequencies is refused, since Splink would read the frequencies
+    from it.
+  - -0.0 in a floating-point column is read as 0.0, as SQL compares them.
+- **Exporting.** `export-splink` refuses `lowercase: true`, `max_block_size`
+  and `days_within` without `strict_dates`, which Splink settings cannot
+  express, and warns when the model was trained without `raw_values`: Splink
+  will not trim values or treat empty strings as missing, so clean the data
+  the same way before using the exported settings.
+
+[bench/splink_parity](bench/splink_parity) has the scripts used to compare
+the two tools pair by pair.
+
+Scores are computed and written as 64-bit floats, and the Winkler step of
+`jaro_winkler` is evaluated the way DuckDB evaluates it, so a similarity that
+sits exactly on a threshold falls on the same side in both tools.
 
 ## Running on AWS
 
@@ -205,8 +334,10 @@ repository; S3 access was tested against a local S3 emulator.
 Compared with Splink: no arbitrary SQL in blocking rules or comparison levels
 (only the level types above), no array or geographic comparisons, term-frequency
 adjustment only on the exact level, no charts or labelling tools, and no
-incremental linking of new records against an existing clustered set. Models
-are not interchangeable with Splink's JSON format.
+incremental linking of new records against an existing clustered set. Splink
+models that stay within those limits can be imported and exported (see
+[Working with Splink models](#working-with-splink-models)); others are
+rejected rather than approximated.
 
 ## Tests
 
@@ -217,5 +348,12 @@ cargo test --release
 covers the string metrics against a reference implementation (200k random
 cases), blocking against a brute-force enumeration in every link mode, the
 signature filter against unfiltered comparison, EM on data with known
-parameters, and two end-to-end runs that check precision and recall on
-generated data.
+parameters, the Splink import and export, the checks that keep imported
+models exact, size-aware clustering, and end-to-end runs that check precision
+and recall on generated data, the output columns and the command-line
+messages.
+
+One binary runs on any x86-64 or ARM64 CPU: the hot loops have a second copy
+for x86-64 CPUs with a population-count instruction, chosen at run time.
+Setting `FERROLINK_NO_POPCNT=1` forces the portable copy (same results,
+slower), which the tests use to check that both give identical output.
