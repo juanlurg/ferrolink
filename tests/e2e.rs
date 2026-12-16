@@ -577,8 +577,10 @@ fn options_and_messages() {
     let names: Vec<&str> = splink["comparisons"].as_array().unwrap().iter().map(|c| c["output_column_name"].as_str().unwrap()).collect();
     assert_eq!(names, ["first_name", "surname", "dob", "city", "email", "first_name_2"]);
 
-    // A Splink model with a level that has no m/u: the error and the help
-    // point at `--missing defaults`, which is what reproduces Splink.
+    // A Splink model with a level that has no m/u: the errors and the help
+    // point at `--missing defaults`, which is what reproduces Splink (in the
+    // session that trained the model as well as from the saved JSON); 1e-6
+    // is never presented as something Splink scores with.
     let mut untrained = splink.clone();
     untrained["comparisons"][0]["comparison_levels"][2].as_object_mut().unwrap().remove("m_probability");
     let untrained_path = dir.join("untrained.json");
@@ -588,10 +590,12 @@ fn options_and_messages() {
     assert!(message.contains("--missing defaults") && !message.contains("--missing unobserved"), "{message}");
     let converted = dir.join("converted.json");
     let message = fails(bin().args(["import-splink", "--model"]).arg(&untrained_path).arg("--output").arg(&converted));
-    let (defaults, unobserved) = (message.find("--missing defaults").unwrap(), message.find("--missing unobserved").unwrap());
-    assert!(defaults < unobserved && message.contains("reproduces Splink's output"), "{message}");
+    assert!(message.contains("--missing defaults") && message.contains("reproduces Splink's output"), "{message}");
+    assert!(message.contains("session that trained the model") && !message.contains("unobserved"), "{message}");
     let help = String::from_utf8(bin().args(["import-splink", "--help"]).output().unwrap().stdout).unwrap();
-    assert!(help.contains("reproduce Splink's output"), "{help}");
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("both in the session that trained the model and when it predicts from the saved JSON"), "{help}");
+    assert!(help.contains("`unobserved`: 1e-6 for each missing value, an alternative fill that does not reproduce Splink's scores"), "{help}");
     run(bin().args(["import-splink", "--missing", "defaults", "--model"]).arg(&untrained_path).arg("--output").arg(&converted));
     let _ = std::fs::remove_dir_all(&dir);
 }

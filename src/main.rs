@@ -144,12 +144,11 @@ enum Command {
         settings_only: bool,
         /// How to fill m/u probabilities the JSON lacks (Splink leaves a level
         /// out when training never observed it). `defaults`: Splink's built-in
-        /// default m/u for the level's position, which is what Splink itself
-        /// scores with when it predicts from this JSON; choose this to
-        /// reproduce Splink's output for a saved model. `unobserved`: 1e-6
-        /// for both, the placeholder Splink uses only inside the session
-        /// that trained the model, before it is saved; scores then differ
-        /// from what the saved model gives in Splink. `error`: refuse.
+        /// default m/u for the level's position, which is what Splink 5
+        /// scores with, both in the session that trained the model and when
+        /// it predicts from the saved JSON; choose this to reproduce Splink's
+        /// output. `unobserved`: 1e-6 for each missing value, an alternative
+        /// fill that does not reproduce Splink's scores. `error`: refuse.
         #[arg(long, value_enum, default_value = "error")]
         missing: splink::Missing,
     },
@@ -331,10 +330,9 @@ fn main() -> Result<()> {
                 }
                 (None, false) => bail!(
                     "{model} has no complete set of m/u probabilities and prior. Pass --missing defaults to fill them with \
-                     Splink's built-in defaults by level position (what Splink scores with when it predicts from this \
-                     JSON, so this reproduces Splink's output for a saved model); --missing unobserved to use 1e-6 (only \
-                     what the Splink session that trained the model used before saving it); or --settings-only to \
-                     convert just the settings and train with ferrolink"
+                     Splink's built-in defaults by level position (what Splink 5 scores with, in the session that \
+                     trained the model and when it predicts from this JSON, so this reproduces Splink's output), or \
+                     --settings-only to convert just the settings and train with ferrolink"
                 ),
             }
         }

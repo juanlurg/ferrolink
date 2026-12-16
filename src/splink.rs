@@ -437,16 +437,17 @@ fn f64_field(obj: &Map<String, Value>, key: &str) -> Option<f64> {
 
 /// What to do with a level that has no `m_probability` / `u_probability`.
 /// Splink omits them from the saved JSON when training never observed the
-/// level, and then scores it differently before and after a save/load.
+/// level, and scores the level with its built-in defaults (checked against
+/// Splink 5.0.0, in the training session and after a save/load alike).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Missing {
     /// Refuse: the model is not fully trained.
     Error,
-    /// 1e-6, what only the Splink session that trained the model predicts
-    /// with ("level not observed in training dataset"), before saving it.
+    /// 1e-6 for each missing value: an alternative fill that does not
+    /// reproduce Splink's scores.
     Unobserved,
-    /// Splink's built-in defaults by level position, what a Linker built from
-    /// the saved JSON predicts with: this reproduces a saved model's output.
+    /// Splink's built-in defaults by level position, what Splink predicts
+    /// with: this reproduces Splink's output.
     Defaults,
 }
 

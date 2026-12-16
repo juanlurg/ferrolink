@@ -375,7 +375,7 @@ impl Model {
                 anyhow::anyhow!(
                     "{path}: the Splink model is not fully trained (m/u probabilities or the prior are missing: {}); \
                      convert it with `ferrolink import-splink --missing defaults`, which fills them the way Splink does \
-                     when it predicts from this JSON (see `ferrolink import-splink --help` for the alternative)",
+                     when it predicts with this model",
                     imported.notes.join("; ")
                 )
             });
