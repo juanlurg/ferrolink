@@ -53,7 +53,7 @@ struct Scorer {
     /// `weights[k][level]`; the null level weighs nothing.
     weights: Vec<Vec<f64>>,
     /// `tf[k][value id]`: extra weight for an exact match on that value.
-    tf: Vec<Option<Vec<f32>>>,
+    tf: Vec<Option<Vec<f64>>>,
     mults: Vec<u64>,
 }
 
@@ -81,7 +81,7 @@ impl Scorer {
                     .iter()
                     .map(|&c| {
                         let freq = (c as f64 / col.non_null as f64).max(floor);
-                        (scale * (u_exact / freq).log2()) as f32
+                        scale * (u_exact / freq).log2()
                     })
                     .collect()
             }));
@@ -100,7 +100,7 @@ impl Scorer {
             pattern += level as u64 * self.mults[k];
             if level == 0 {
                 if let Some(tf) = &self.tf[k] {
-                    weight += tf[cmp.local_value(k, local, i) as usize] as f64;
+                    weight += tf[cmp.local_value(k, local, i) as usize];
                 }
             }
         }
@@ -109,7 +109,7 @@ impl Scorer {
 }
 
 /// One kept pair: record indices, match weight, comparison pattern.
-type Scored = (u32, u32, f32, u64);
+type Scored = (u32, u32, f64, u64);
 
 /// Per-task buffer of kept pairs, flushed to the writer in chunks.
 struct Buffer {
@@ -174,8 +174,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     if scorer.prior.is_nan() || scorer.weights.iter().flatten().any(|w| w.is_nan()) {
         bail!("the model contains invalid probabilities");
     }
-    let write_weight = probability_to_weight(opts.threshold) as f32;
-    let cluster_weight = probability_to_weight(opts.cluster_threshold) as f32;
+    let write_weight = probability_to_weight(opts.threshold);
+    let cluster_weight = probability_to_weight(opts.cluster_threshold);
     // Workers pass on every pair the writer or the clustering needs.
     let keep_weight = match (&opts.output, &opts.clusters) {
         (Some(_), Some(_)) => write_weight.min(cluster_weight),
@@ -256,9 +256,9 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                         }))));
                     }
                 }
-                columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2 as f64))));
+                columns.push(Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))));
                 columns.push(Arc::new(Float64Array::from_iter_values(
-                    rows.iter().map(|r| 1.0 / (1.0 + (-(r.2 as f64)).exp2())),
+                    rows.iter().map(|r| 1.0 / (1.0 + (-r.2).exp2())),
                 )));
                 if opts.gammas {
                     let mut gammas: Vec<Vec<i8>> = vec![Vec::with_capacity(rows.len()); cmp_ref.len()];
@@ -297,8 +297,8 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
                 |buf, local, i, j, a, b| {
                     buf.compared += 1;
                     let (weight, pattern) = scorer.score(&cmp, local, i, j);
-                    if weight as f32 >= keep_weight {
-                        buf.rows.push((a, b, weight as f32, pattern));
+                    if weight >= keep_weight {
+                        buf.rows.push((a, b, weight, pattern));
                         if buf.rows.len() >= 16_384 {
                             buf.flush();
                         }
