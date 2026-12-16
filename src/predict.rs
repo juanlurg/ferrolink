@@ -7,13 +7,14 @@ use std::sync::mpsc;
 use anyhow::{Result, bail};
 use arrow_array::{ArrayRef, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
+use rayon::prelude::*;
 
 use crate::blocking::{BlockIndex, IndexCache, PairScan};
 use crate::compare::{Comparer, Gathered};
 use crate::config::{LinkType, Model, describe_rule};
 use crate::data::{Dataset, Ids};
 use crate::log;
-use crate::sink::Sink;
+use crate::sink::{ROW_GROUP_ROWS, Sink};
 
 pub struct PredictOptions {
     /// Where to write scored pairs (`.parquet` or `.csv`); `None` skips it.
@@ -341,31 +342,40 @@ pub fn predict(ds: &Dataset, model: &Model, opts: &PredictOptions, cache: &mut I
     })?;
     stats.pairs_kept = kept;
 
-    if let (Some(path), Some(mut uf)) = (&opts.clusters, uf) {
+    if let (Some(path), Some(uf)) = (&opts.clusters, uf) {
         let span = crate::timing::span("predict.cluster_roots");
-        let roots: Vec<u32> = (0..ds.n as u32).map(|r| uf.find(r)).collect();
+        // A record's parent never has a larger index, so one forward pass
+        // resolves every root.
+        let mut roots = uf.parent;
+        for r in 0..ds.n {
+            let parent = roots[r] as usize;
+            if parent != r {
+                roots[r] = roots[parent];
+            }
+        }
         let mut sizes = vec![0u32; ds.n];
         for &r in &roots {
             sizes[r as usize] += 1;
         }
-        stats.clusters = sizes.iter().filter(|&&s| s > 0).count() as u64;
-        stats.records_in_multi_record_clusters = sizes.iter().filter(|&&s| s > 1).map(|&s| s as u64).sum();
+        stats.clusters = sizes.par_iter().filter(|&&s| s > 0).count() as u64;
+        stats.records_in_multi_record_clusters = sizes.par_iter().filter(|&&s| s > 1).map(|&s| s as u64).sum();
+        drop(sizes);
 
         drop(span);
         let _span = crate::timing::span("predict.cluster_write");
         let schema = Arc::new(Schema::new(vec![id_field("unique_id", &ds.ids), id_field("cluster_id", &ds.ids)]));
         let mut sink = Sink::create(path, schema.clone())?;
-        for start in (0..ds.n).step_by(1 << 20) {
-            let end = (start + (1 << 20)).min(ds.n);
-            let batch = RecordBatch::try_new(
+        sink.write_groups(ds.n.div_ceil(ROW_GROUP_ROWS), |group| {
+            let start = group * ROW_GROUP_ROWS;
+            let end = (start + ROW_GROUP_ROWS).min(ds.n);
+            Ok(RecordBatch::try_new(
                 schema.clone(),
                 vec![
                     id_array(&ds.ids, start as u32..end as u32),
                     id_array(&ds.ids, roots[start..end].iter().copied()),
                 ],
-            )?;
-            sink.write(&batch)?;
-        }
+            )?)
+        })?;
         sink.finish()?;
     }
     Ok(stats)

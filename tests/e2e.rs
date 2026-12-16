@@ -148,3 +148,98 @@ fn link_only_compares_across_files() {
     assert!(recall > 0.93, "recall {recall}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs `cmd` like `run`, failing instead of hanging if it does not finish.
+fn run_within(cmd: &mut Command, seconds: u64) -> serde_json::Value {
+    let mut child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("command did not finish within {seconds} s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// Keeping every compared pair makes the output the bottleneck: several
+/// Parquet row groups are encoded while the comparing threads wait for the
+/// writer. The run must finish, and the Parquet file must hold exactly the
+/// pairs and scores of the CSV output, with one cluster row per record.
+#[test]
+fn parquet_output_of_every_pair_matches_csv() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float64Type, Int64Type};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let dir = workdir("keepall");
+    let data = dir.join("people.parquet");
+    run(bin().args(["generate", "--rows", "150000", "--seed", "5", "--output"]).arg(&data));
+    let model = dir.join("model.json");
+    run(bin().args(["train", "--settings", "examples/people.yaml", "--input"]).arg(&data).arg("--model").arg(&model));
+    let predict = |pairs: &Path, clusters: &Path| {
+        run_within(
+            bin()
+                .args(["predict", "--threshold", "0", "--model"])
+                .arg(&model)
+                .arg("--input")
+                .arg(&data)
+                .arg("--output")
+                .arg(pairs)
+                .arg("--clusters")
+                .arg(clusters),
+            300,
+        )
+    };
+    let summary = predict(&dir.join("pairs.parquet"), &dir.join("clusters.parquet"));
+    let kept = summary["pairs_kept"].as_u64().unwrap();
+    assert_eq!(kept, summary["pairs_compared"].as_u64().unwrap());
+    assert!(kept > 2 * (1 << 20), "want several row groups, got {kept} pairs");
+    predict(&dir.join("pairs.csv"), &dir.join("clusters.csv"));
+
+    let read = |path: &Path| -> Vec<arrow_array::RecordBatch> {
+        let file = std::fs::File::open(path).unwrap();
+        ParquetRecordBatchReaderBuilder::try_new(file).unwrap().build().unwrap().map(|b| b.unwrap()).collect()
+    };
+    let mut from_parquet: Vec<(i64, i64, u64, u64)> = Vec::new();
+    for batch in read(&dir.join("pairs.parquet")) {
+        let l = batch.column_by_name("unique_id_l").unwrap().as_primitive::<Int64Type>();
+        let r = batch.column_by_name("unique_id_r").unwrap().as_primitive::<Int64Type>();
+        let w = batch.column_by_name("match_weight").unwrap().as_primitive::<Float64Type>();
+        let p = batch.column_by_name("match_probability").unwrap().as_primitive::<Float64Type>();
+        for i in 0..batch.num_rows() {
+            from_parquet.push((l.value(i), r.value(i), w.value(i).to_bits(), p.value(i).to_bits()));
+        }
+    }
+    let mut from_csv: Vec<(i64, i64, u64, u64)> = read_csv(&dir.join("pairs.csv"))
+        .iter()
+        .map(|r| {
+            let float = |name: &str| r[name].parse::<f64>().unwrap().to_bits();
+            (r["unique_id_l"].parse().unwrap(), r["unique_id_r"].parse().unwrap(), float("match_weight"), float("match_probability"))
+        })
+        .collect();
+    from_parquet.sort_unstable();
+    from_csv.sort_unstable();
+    assert_eq!(from_parquet.len() as u64, kept);
+    assert!(from_parquet == from_csv, "Parquet and CSV pairs differ");
+
+    let mut clusters_parquet: Vec<(i64, i64)> = Vec::new();
+    for batch in read(&dir.join("clusters.parquet")) {
+        let id = batch.column_by_name("unique_id").unwrap().as_primitive::<Int64Type>();
+        let cluster = batch.column_by_name("cluster_id").unwrap().as_primitive::<Int64Type>();
+        clusters_parquet.extend((0..batch.num_rows()).map(|i| (id.value(i), cluster.value(i))));
+    }
+    let clusters_csv: Vec<(i64, i64)> = read_csv(&dir.join("clusters.csv"))
+        .iter()
+        .map(|r| (r["unique_id"].parse().unwrap(), r["cluster_id"].parse().unwrap()))
+        .collect();
+    assert_eq!(clusters_parquet.len(), 150_000);
+    assert_eq!(clusters_parquet, clusters_csv);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
