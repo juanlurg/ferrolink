@@ -14,8 +14,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use rayon::prelude::*;
 
-use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, mix64, total_pairs};
-use crate::compare::{Comparer, PatternCounts};
+use crate::blocking::{BlockIndex, IndexCache, NoGather, PairScan, PairVisitor, mix64, total_pairs};
+use crate::compare::{Comparer, Gathered, PatternCounts};
 use crate::config::{ComparisonParams, Level, LevelParams, LinkType, Model, Settings, describe_rule};
 use crate::data::Dataset;
 use crate::log;
@@ -51,10 +51,56 @@ impl Hist {
     }
 }
 
+/// `sample_pairs` compiled for CPUs with a population-count instruction.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn sample_pairs_popcnt(ds: &Dataset, cmp: &Comparer, settings: &Settings, h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
+    sample_pairs(ds, cmp, settings, h, chunk, pairs)
+}
+
+/// Adds the patterns of one chunk of random record pairs to `h`.
+///
+/// The pairs are drawn a few hundred at a time and compared one comparison
+/// at a time: fetch the column's values for the whole batch, then sweep over
+/// them. Random records are scattered all over memory; in loops this simple
+/// the CPU overlaps the cache misses instead of taking them one by one.
+#[inline(always)]
+fn sample_pairs(ds: &Dataset, cmp: &Comparer, settings: &Settings, mut h: PatternCounts, chunk: u64, pairs: u64) -> PatternCounts {
+    const BATCH: u64 = 256;
+    let n = ds.n as u64;
+    let cross_source_only = settings.link_type == LinkType::LinkOnly;
+    let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
+    let mut records: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
+    let mut values: Vec<u32> = Vec::with_capacity(2 * BATCH as usize);
+    let mut patterns: Vec<u64> = Vec::with_capacity(BATCH as usize);
+    let mut left = pairs;
+    while left > 0 {
+        let take = left.min(BATCH);
+        left -= take;
+        records.clear();
+        for _ in 0..take {
+            state = mix64(state);
+            let a = ((state >> 32) * n >> 32) as u32;
+            let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
+            if a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]) {
+                records.extend([a.min(b), a.max(b)]);
+            }
+        }
+        patterns.clear();
+        patterns.resize(records.len() / 2, 0);
+        for k in 0..cmp.len() {
+            values.clear();
+            cmp.gather_values(k, &records, &mut values);
+            cmp.add_levels_pairs(k, &values, &mut patterns);
+        }
+        h.add_all(&patterns, None);
+    }
+    h
+}
+
 /// Compares random record pairs and counts the patterns. Enumerates every pair
 /// instead when the dataset is small enough.
 fn random_pair_counts(ds: &Dataset, cmp: &Comparer, settings: &Settings) -> PatternCounts {
-    let n = ds.n as u64;
     let cross_source_only = settings.link_type == LinkType::LinkOnly;
     let allowed = |a: u32, b: u32| a != b && !(cross_source_only && ds.source[a as usize] == ds.source[b as usize]);
     let target = settings.training.u_max_pairs;
@@ -78,19 +124,16 @@ fn random_pair_counts(ds: &Dataset, cmp: &Comparer, settings: &Settings) -> Patt
             .reduce_with(merge)
     } else {
         const CHUNK: u64 = 1 << 16;
+        let sample_chunk = |h: PatternCounts, chunk: u64| sample_pairs(ds, cmp, settings, h, chunk, CHUNK);
         (0..target.div_ceil(CHUNK))
             .into_par_iter()
-            .fold(empty, |mut h, chunk| {
-                let mut state = mix64(settings.training.seed.wrapping_mul(0x9E37_79B9).wrapping_add(chunk));
-                for _ in 0..CHUNK {
-                    state = mix64(state);
-                    let a = ((state >> 32) * n >> 32) as u32;
-                    let b = ((state & 0xFFFF_FFFF) * n >> 32) as u32;
-                    if allowed(a, b) {
-                        h.add(cmp.pattern(a.min(b), a.max(b)), 1);
-                    }
+            .fold(empty, |h, chunk| {
+                #[cfg(target_arch = "x86_64")]
+                if crate::blocking::use_popcnt() {
+                    // SAFETY: `use_popcnt` is only true when the CPU has the feature.
+                    return unsafe { sample_pairs_popcnt(ds, cmp, settings, h, chunk, CHUNK) };
                 }
-                h
+                sample_chunk(h, chunk)
             })
             .reduce_with(merge)
     };
@@ -118,6 +161,40 @@ fn level_shares(hist: &Hist, cmp: &Comparer) -> Vec<Vec<f64>> {
         }
     }
     tallies
+}
+
+/// Counts the comparison pattern of every pair of a scan. Comparisons that
+/// are not `active` are not evaluated and count as their first level.
+struct CountPatterns<'a> {
+    cmp: &'a Comparer<'a>,
+    active: &'a [bool],
+}
+
+/// A batch's pattern counts plus a buffer for the patterns of one row.
+struct RowCounts {
+    counts: PatternCounts,
+    row: Vec<u64>,
+}
+
+impl PairVisitor<Gathered> for CountPatterns<'_> {
+    type State = RowCounts;
+
+    fn init(&self) -> RowCounts {
+        RowCounts { counts: PatternCounts::new(self.cmp.n_patterns), row: Vec::new() }
+    }
+
+    #[inline(always)]
+    fn visit_row(&self, state: &mut RowCounts, local: &Gathered, _: &[u32], i: usize, end: usize, skip: Option<&[u8]>) {
+        // One sweep over the row per comparison builds up the patterns.
+        state.row.clear();
+        state.row.resize(end - i - 1, 0);
+        for k in 0..self.cmp.len() {
+            if self.active[k] {
+                self.cmp.add_levels_row(k, local, i, end, skip, &mut state.row);
+            }
+        }
+        state.counts.add_all(&state.row, skip);
+    }
 }
 
 struct EmOutcome {
@@ -201,7 +278,8 @@ fn median(values: &mut [f64]) -> f64 {
 }
 
 pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Result<Model> {
-    let cmp = Comparer::new(ds, settings)?;
+    let cmp = indexes.comparer(settings)?;
+    let cmp = &*cmp;
     let n_cmp = cmp.len();
     let cfg = &settings.training;
     let all_pairs = total_pairs(ds, settings.link_type);
@@ -210,8 +288,10 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
     }
 
     // --- u: random pairs -------------------------------------------------
-    let hist = Hist::new(&cmp, &random_pair_counts(ds, &cmp, settings));
-    let u = level_shares(&hist, &cmp);
+    let span = crate::timing::span("train.u_scan");
+    let hist = Hist::new(cmp, &random_pair_counts(ds, cmp, settings));
+    drop(span);
+    let u = level_shares(&hist, cmp);
     log!("estimated u from {} random pairs", hist.total() as u64);
 
     // --- m: one EM session per blocking rule -------------------------------
@@ -250,18 +330,18 @@ pub fn train(ds: &Dataset, settings: &Settings, indexes: &mut IndexCache) -> Res
             max_block: settings.max_block_size,
             sample: (rate < 1.0).then_some((rate, cfg.seed)),
         };
+        let span = crate::timing::span("train.em_scan");
+        // A session ignores the comparisons on the columns it blocks on,
+        // so their levels are not worked out at all.
         let counts = scan
-            .fold(
-                &cmp,
-                || PatternCounts::new(cmp.n_patterns),
-                |h, local, i, j, _, _| h.add(cmp.pattern_local(local, i, j), 1),
-                |mut x, y| {
-                    x.merge(y);
-                    x
-                },
-            )
-            .unwrap_or_else(|| PatternCounts::new(cmp.n_patterns));
-        let hist = Hist::new(&cmp, &counts);
+            .fold_with(cmp, &CountPatterns { cmp, active: &active }, |mut x, y| {
+                x.counts.merge(y.counts);
+                x
+            })
+            .map_or_else(|| PatternCounts::new(cmp.n_patterns), |state| state.counts);
+        drop(span);
+        let _span = crate::timing::span("train.em_iterate");
+        let hist = Hist::new(cmp, &counts);
         let seen = hist.total();
         if seen == 0.0 {
             log!("EM on [{name}]: skipped, no pairs");

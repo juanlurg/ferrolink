@@ -9,6 +9,8 @@ mod metrics;
 mod predict;
 mod remote;
 mod sink;
+mod splink;
+mod timing;
 mod train;
 
 use std::sync::OnceLock;
@@ -40,7 +42,14 @@ pub fn elapsed() -> f64 {
 #[derive(Parser)]
 #[command(version, about = "Fast probabilistic record linkage and deduplication (Fellegi-Sunter model)")]
 struct Cli {
-    /// Worker threads (default: all cores).
+    /// Worker threads (default: all cores) for loading, indexing, training
+    /// and comparing pairs. While pairs are compared, one more thread
+    /// collects the results, and for a Parquet --output it hands the
+    /// encoding of the columns to up to min(N, 4, number of output columns)
+    /// further threads, waiting while they work. So besides the main
+    /// thread, --threads N means N + 1 + min(N, 4) threads at most, of which
+    /// up to N + min(N, 4) compute at the same time. CSV output is written
+    /// by the collecting thread itself.
     #[arg(long, global = true)]
     threads: Option<usize>,
     #[command(subcommand)]
@@ -70,9 +79,19 @@ struct OutputArgs {
     /// Merge records into a cluster when a pair reaches this probability.
     #[arg(long, default_value_t = 0.9)]
     cluster_threshold: f64,
-    /// Add gamma_<column> comparison levels to the pairs output.
+    /// Add gamma_<name> comparison levels to the pairs output; <name> is the
+    /// comparison's output_column_name, or else its column (with _2, _3, ...
+    /// appended when several comparisons would share a name).
     #[arg(long)]
     gammas: bool,
+    /// Size-aware cluster linking: pairs are applied strongest first, and a
+    /// pair joins two groups A and B only if its match weight is at least
+    /// the --cluster-threshold weight plus this many bits times
+    /// log2(|A| * |B|), so one borderline pair cannot chain two large groups
+    /// together. 0 is plain connected components; 1 with
+    /// --cluster-threshold 0.5 is a good starting point.
+    #[arg(long, value_name = "BITS", default_value_t = 0.0)]
+    cluster_size_penalty: f64,
 }
 
 #[derive(Subcommand)]
@@ -90,7 +109,8 @@ enum Command {
     },
     /// Score candidate pairs with a trained model and optionally cluster them.
     Predict {
-        /// Trained model from `train`.
+        /// Trained model from `train`, or a trained model saved by Splink 5
+        /// (DuckDB dialect), which is converted on the fly.
         #[arg(long, short)]
         model: String,
         #[command(flatten)]
@@ -111,6 +131,41 @@ enum Command {
         #[arg(long, short)]
         model: Option<String>,
     },
+    /// Convert a Splink saved-model JSON into a ferrolink model, or with
+    /// --settings-only a Splink settings or saved-model JSON into ferrolink settings.
+    ImportSplink {
+        /// Splink JSON from `linker.misc.save_model_to_json()` or a settings dict.
+        #[arg(long, short)]
+        model: String,
+        /// ferrolink model (or settings) JSON to write.
+        #[arg(long, short)]
+        output: String,
+        /// Write settings only, dropping any m/u probabilities.
+        #[arg(long)]
+        settings_only: bool,
+        /// How to fill m/u probabilities the JSON lacks (Splink leaves a level
+        /// out when training never observed it). `defaults`: Splink's built-in
+        /// default m/u for the level's position, which is what Splink 5
+        /// scores with, both in the session that trained the model and when
+        /// it predicts from the saved JSON; choose this to reproduce Splink's
+        /// output. `unobserved`: 1e-6 for each missing value, an alternative
+        /// fill that does not reproduce Splink's scores. `error`: refuse.
+        #[arg(long, value_enum, default_value = "error")]
+        missing: splink::Missing,
+    },
+    /// Convert a ferrolink model into Splink settings JSON (DuckDB dialect).
+    ExportSplink {
+        /// ferrolink model from `train`.
+        #[arg(long, short)]
+        model: String,
+        /// Splink settings JSON to write.
+        #[arg(long, short)]
+        output: String,
+    },
+    /// Print the string metrics for tab-separated pairs on stdin (for
+    /// cross-checking against other implementations).
+    #[command(hide = true)]
+    Metrics,
     /// Write synthetic people data with known duplicates.
     Generate {
         #[arg(long, default_value_t = 100_000)]
@@ -135,16 +190,26 @@ impl Summary {
     /// Runs `f`, recording how long it took under `<stage>_seconds`.
     fn time<T>(&mut self, stage: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let start = Instant::now();
+        let cpu = timing::cpu_seconds();
         let out = f()?;
         self.set(&format!("{stage}_seconds"), (start.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+        self.set(&format!("{stage}_cpu_seconds"), ((timing::cpu_seconds() - cpu) * 1000.0).round() / 1000.0);
         Ok(out)
     }
 }
 
 fn load(settings: &Settings, input: &InputArgs, staging: &mut Staging, summary: &mut Summary) -> Result<Dataset> {
+    if settings.link_type == config::LinkType::LinkOnly && input.input.len() < 2 {
+        bail!(
+            "link_type is link_only, which only compares records from different --input sources, but {} was given: \
+             no pair would ever be compared. Pass each dataset as its own --input (a directory counts as one source), \
+             or use dedupe_only / link_and_dedupe",
+            if input.input.len() == 1 { "one --input" } else { "no --input" }
+        );
+    }
     let ds = summary.time("load", || {
         let local: Vec<String> = input.input.iter().map(|uri| staging.data(uri)).collect::<Result<_>>()?;
-        data::load(&local, &input.input, &settings.unique_id, &settings.columns(), settings.lowercase)
+        data::load(&local, &input.input, &settings.unique_id, &settings.columns(), settings.lowercase, settings.raw_values)
     })?;
     log!("loaded {} records, {} columns", ds.n, ds.columns.len());
     summary.set("records", ds.n);
@@ -173,12 +238,20 @@ fn predict(
     if output.output.is_none() && output.clusters.is_none() {
         bail!("nothing to write: give --output and/or --clusters");
     }
+    let penalty = output.cluster_size_penalty;
+    if !(penalty.is_finite() && penalty >= 0.0) {
+        bail!("--cluster-size-penalty must be a finite number of bits, 0 or more (got {penalty})");
+    }
+    if penalty > 0.0 && output.clusters.is_none() {
+        bail!("--cluster-size-penalty only affects clustering: give --clusters as well");
+    }
     let opts = PredictOptions {
         output: output.output.as_deref().map(|uri| staging.output(uri)).transpose()?,
         threshold: output.threshold,
         clusters: output.clusters.as_deref().map(|uri| staging.output(uri)).transpose()?,
         cluster_threshold: output.cluster_threshold,
         gammas: output.gammas,
+        size_penalty: penalty,
     };
     let stats = summary.time("predict", || predict::predict(ds, model, &opts, indexes))?;
     summary.set("pairs_compared", stats.pairs_compared);
@@ -196,6 +269,10 @@ fn predict(
         );
         summary.set("clusters", stats.clusters);
         summary.set("records_in_multi_record_clusters", stats.records_in_multi_record_clusters);
+        if let Some((links, refused)) = stats.cluster_links {
+            summary.set("cluster_links", links);
+            summary.set("cluster_links_refused", refused);
+        }
     }
     Ok(())
 }
@@ -232,6 +309,63 @@ fn main() -> Result<()> {
             }
             predict(&ds, &trained, output, &mut indexes, &mut staging, &mut summary)?;
         }
+        Command::ImportSplink { model, output, settings_only, missing } => {
+            let path = staging.file(model)?;
+            let text = std::fs::read_to_string(&path)?;
+            let value: serde_json::Value = serde_json::from_str(&text)?;
+            let imported = splink::import(&value, *missing)?;
+            for note in &imported.notes {
+                log!("note: {note}");
+            }
+            let out = staging.output(output)?;
+            match (imported.model, *settings_only) {
+                (Some(m), false) => {
+                    m.save(&out)?;
+                    log!("trained Splink model converted; ferrolink model saved to {output}");
+                    summary.set("wrote", "model");
+                }
+                (_, true) => {
+                    std::fs::write(&out, serde_json::to_string_pretty(&imported.settings)?)?;
+                    log!("ferrolink settings saved to {output}");
+                    summary.set("wrote", "settings");
+                }
+                (None, false) => bail!(
+                    "{model} has no complete set of m/u probabilities and prior. Pass --missing defaults to fill them with \
+                     Splink's built-in defaults by level position (what Splink 5 scores with, in the session that \
+                     trained the model and when it predicts from this JSON, so this reproduces Splink's output), or \
+                     --settings-only to convert just the settings and train with ferrolink"
+                ),
+            }
+        }
+        Command::ExportSplink { model, output } => {
+            let model = Model::from_path(&staging.file(model)?)?;
+            let value = splink::export(&model)?;
+            for warning in splink::export_warnings(&model) {
+                log!("warning: {warning}");
+            }
+            std::fs::write(staging.output(output)?, serde_json::to_string_pretty(&value)?)?;
+            log!("Splink settings saved to {output}");
+        }
+        Command::Metrics => {
+            use std::io::{BufRead, Write};
+            let stdout = std::io::stdout();
+            let mut out = std::io::BufWriter::new(stdout.lock());
+            for line in std::io::stdin().lock().lines() {
+                let line = line?;
+                let Some((a, b)) = line.split_once('\t') else { bail!("expected two tab-separated values: {line:?}") };
+                writeln!(
+                    out,
+                    "{}\t{}\t{:?}\t{:?}\t{:?}",
+                    metrics::levenshtein_bounded_str(a, b, 1_000_000),
+                    metrics::damerau_levenshtein_str(a, b),
+                    metrics::jaro_str(a, b),
+                    metrics::jaro_winkler_str(a, b),
+                    compare::parse_days_strict(a),
+                )?;
+            }
+            out.flush()?;
+            return Ok(());
+        }
         Command::Generate { rows, seed, output } => {
             let local = staging.output(output)?;
             summary.time("generate", || generate::generate(*rows, *seed, &local))?;
@@ -240,6 +374,7 @@ fn main() -> Result<()> {
     }
     summary.time("upload", || staging.finish())?;
     summary.set("total_seconds", (elapsed() * 1000.0).round() / 1000.0);
+    summary.set("detail", timing::detail());
     println!("{}", serde_json::Value::Object(summary.0));
     Ok(())
 }
